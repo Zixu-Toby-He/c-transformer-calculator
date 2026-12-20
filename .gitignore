@@ -1,0 +1,6 @@
+build/
+run/
+test_exe/
+result/
+__pycache__/
+*.pyc
