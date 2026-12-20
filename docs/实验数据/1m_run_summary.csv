@@ -1,0 +1,6 @@
+phase,description,log_file,start_weight,lr,executed_epochs,evaluations,first_loss,last_loss,best_exact,best_local_epoch,best_percent,training_elapsed_hours
+1,Phase 1: from scratch,1m_training_log.csv,random_init,max_lr 0.002,104,20,1.980929,0.000449,232/243,80,95.4733,8.494
+2,"Phase 2: resume, 10 epochs",1m_training_log.csv,phase1_epoch80,max_lr 0.0005,10,2,0.002813,0.002785,228/243,5,93.8272,2.750
+3,"Phase 3: gentle refine, 3 epochs",1m_training_log.csv,phase1_epoch80,max_lr 0.00015,3,3,0.002741,0.001897,234/243,2,96.2963,0.468
+4,"Phase 4: refine, 24 epochs",1m_training_log.csv,phase3_epoch2,max_lr 0.00012,24,12,0.001903,0.000478,234/243,4,96.2963,2.223
+5,"Phase 5: refine, 3 epochs",1m_training_log.csv,phase3_epoch2,max_lr 8e-05,3,3,0.001953,0.001744,234/243,1,96.2963,0.548

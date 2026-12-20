@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
-"""汇总 1M 模型各阶段日志，生成总览 CSV 与四面板可视化。
+"""从 docs/实验数据/1m_training_log.csv 生成 1M 训练总览与汇总 CSV。
 
-阶段日志（按发生顺序）：
-  training_log.csv         从零训练，104 轮
-  training_log_phase2.csv  从第 80 轮最佳权重续训，10 轮
-  training_log_phase3.csv  从第 80 轮最佳权重重训 3 轮（产生最终 234/243 权重）
-  training_log_phase4.csv  从当前最佳权重续训 24 轮
-  training_log_phase5.csv  再续训一轮（存在则自动纳入）
-
-输出：
-  docs/1m_training_dashboard.png   四面板总览图
-  docs/1m_evaluation_summary.csv   所有评测点（含阶段与累计轮次）
-  docs/1m_run_summary.csv          各阶段配置、最佳值和耗时汇总
+合并日志每行包含 phase、phase_epoch、cumulative_epoch、start_from、planned_epochs、
+phase_max_lr、train_loss、learning_rate、softplus_beta、phase_elapsed_seconds、
+inactive_percent 以及留出评测各列。评测汇总与阶段汇总写回 docs/实验数据/，
+四面板图写入 docs/note/figs/1m_training_dashboard.png。
 """
 
 import argparse
@@ -24,19 +17,19 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 ROOT = Path(__file__).resolve().parents[3]
-RUN_OUTPUT = ROOT / "apps" / "training" / "run" / "output"
+DATA_DIR = ROOT / "docs" / "实验数据"
+FIG_DIR = ROOT / "docs" / "note" / "figs"
+DEFAULT_DATA = DATA_DIR / "1m_training_log.csv"
 
-# (阶段编号, 图例名, 日志文件名, 学习率说明, 初始权重说明)
-PHASES = [
-	("1", "Phase 1: from scratch", "training_log.csv", "max_lr 2.0e-3", "random init"),
-	("2", "Phase 2: resume, 10 epochs", "training_log_phase2.csv", "max_lr 5.0e-4", "phase 1 epoch 80"),
-	("3", "Phase 3: gentle refine, 3 epochs", "training_log_phase3.csv", "max_lr 1.5e-4", "phase 1 epoch 80"),
-	("4", "Phase 4: refine, 24 epochs", "training_log_phase4.csv", "max_lr 1.2e-4", "phase 3 epoch 2"),
-	("5", "Phase 5: refine, 3 epochs", "training_log_phase5.csv", "max_lr 8.0e-5", "phase 3 epoch 2"),
-]
-
-# 最终正式权重来自第三阶段第 2 轮：234/243。若未来更换来源，改这里即可。
-FINAL_LOG = "training_log_phase3.csv"
+# 图例名沿用训练阶段说明；原始数值与阶段配置全部来自合并日志本身。
+PHASE_META = {
+	"1": {"label": "Phase 1: from scratch"},
+	"2": {"label": "Phase 2: resume, 10 epochs"},
+	"3": {"label": "Phase 3: gentle refine, 3 epochs"},
+	"4": {"label": "Phase 4: refine, 24 epochs"},
+	"5": {"label": "Phase 5: refine, 3 epochs"},
+}
+FINAL_PHASE = "3"
 FINAL_EPOCH = 2
 # 正式权重的独立完整复核细项（训练 CSV 只记录多步总数，不记录 3/4/5 数拆分）
 FINAL_BY_OPERANDS = {"3": [41, 41], "4": [67, 70], "5": [66, 72]}
@@ -47,10 +40,13 @@ COLORS = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#dc2626"]
 
 def read_log(path: Path):
 	if not path.exists():
-		return []
+		raise SystemExit(f"缺少合并训练日志：{path}")
 	with path.open(encoding="utf-8", newline="") as handle:
 		rows = list(csv.DictReader(handle))
-	return rows if rows and "epoch" in rows[0] and "train_loss" in rows[0] else []
+	required = {"phase", "phase_epoch", "cumulative_epoch", "train_loss"}
+	if not rows or not required.issubset(rows[0]):
+		raise SystemExit(f"训练日志缺少合并字段：{path}")
+	return rows
 
 
 def is_eval(row):
@@ -63,41 +59,32 @@ def pct(correct, total):
 
 def main() -> None:
 	parser = argparse.ArgumentParser()
-	parser.add_argument("--output-dir", type=Path, default=ROOT / "docs")
-	parser.add_argument("--dashboard", type=Path, default=None)
+	parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
+	parser.add_argument("--data-out", type=Path, default=DATA_DIR)
+	parser.add_argument("--dashboard", type=Path, default=FIG_DIR / "1m_training_dashboard.png")
 	args = parser.parse_args()
-	out_dir = args.output_dir
-	out_dir.mkdir(parents=True, exist_ok=True)
-	dashboard = args.dashboard or out_dir / "1m_training_dashboard.png"
+	args.data_out.mkdir(parents=True, exist_ok=True)
+	args.dashboard.parent.mkdir(parents=True, exist_ok=True)
 
+	rows = read_log(args.data)
+	phase_ids = sorted({str(row["phase"]) for row in rows})
 	phases = []
-	offset = 0
-	for phase_id, label, filename, lr_note, source_weight in PHASES:
-		rows = read_log(RUN_OUTPUT / filename)
-		if not rows:
-			continue
-		evals = [row for row in rows if is_eval(row)]
-		for row in rows:
-			row["_local_epoch"] = int(row["epoch"])
-			row["_global_epoch"] = offset + int(row["epoch"])
-		for row in evals:
-			row["_global_epoch"] = offset + int(row["epoch"])
-		phase = {
+	for phase_id in phase_ids:
+		phase_rows = [row for row in rows if str(row["phase"]) == phase_id]
+		evals = [row for row in phase_rows if is_eval(row)]
+		for row in phase_rows:
+			row["_local_epoch"] = int(row["phase_epoch"])
+			row["_global_epoch"] = int(row["cumulative_epoch"])
+			row["_label"] = PHASE_META.get(phase_id, {}).get("label", f"Phase {phase_id}")
+		phases.append({
 			"id": phase_id,
-			"label": label,
-			"filename": filename,
-			"lr_note": lr_note,
-			"source_weight": source_weight,
-			"rows": rows,
+			"label": phase_rows[0]["_label"],
+			"rows": phase_rows,
 			"evals": evals,
-			"offset": offset,
-			"elapsed_seconds": float(rows[-1].get("elapsed_seconds") or 0.0),
-		}
-		phases.append(phase)
-		offset += len(rows)
-
-	if not phases:
-		raise SystemExit("没有找到任何 1M 训练日志")
+			"source_weight": phase_rows[0]["start_from"],
+			"lr_note": f"max_lr {float(phase_rows[0]['phase_max_lr']):.10g}",
+			"elapsed_seconds": max(float(row["phase_elapsed_seconds"]) for row in phase_rows),
+		})
 
 	# ---- 所有评测点：机器可读 CSV ----
 	evaluation_rows = []
@@ -135,7 +122,7 @@ def main() -> None:
 				"multi": multi_correct,
 				"multi_total": multi_total,
 			})
-	eval_csv = out_dir / "1m_evaluation_summary.csv"
+	eval_csv = args.data_out / "1m_evaluation_summary.csv"
 	with eval_csv.open("w", encoding="utf-8", newline="") as handle:
 		writer = csv.DictWriter(handle, fieldnames=list(evaluation_rows[0].keys()))
 		writer.writeheader()
@@ -144,25 +131,25 @@ def main() -> None:
 	# ---- 阶段汇总 CSV ----
 	run_rows = []
 	for phase in phases:
-		rows = phase["rows"]
+		phase_rows = phase["rows"]
 		evals = phase["evals"]
 		best = max(evals, key=lambda r: int(float(r["test_exact"]))) if evals else None
 		run_rows.append({
 			"phase": phase["id"],
 			"description": phase["label"],
-			"log_file": phase["filename"],
+			"log_file": "1m_training_log.csv",
 			"start_weight": phase["source_weight"],
 			"lr": phase["lr_note"],
-			"executed_epochs": len(rows),
+			"executed_epochs": len(phase_rows),
 			"evaluations": len(evals),
-			"first_loss": rows[0]["train_loss"],
-			"last_loss": rows[-1]["train_loss"],
+			"first_loss": phase_rows[0]["train_loss"],
+			"last_loss": phase_rows[-1]["train_loss"],
 			"best_exact": f"{best['test_exact']}/{best['test_total']}" if best else "",
 			"best_local_epoch": best["_local_epoch"] if best else "",
 			"best_percent": f"{pct(int(float(best['test_exact'])), int(float(best['test_total']))):.4f}" if best else "",
 			"training_elapsed_hours": f"{phase['elapsed_seconds'] / 3600.0:.3f}",
 		})
-	run_csv = out_dir / "1m_run_summary.csv"
+	run_csv = args.data_out / "1m_run_summary.csv"
 	with run_csv.open("w", encoding="utf-8", newline="") as handle:
 		writer = csv.DictWriter(handle, fieldnames=list(run_rows[0].keys()))
 		writer.writeheader()
@@ -176,7 +163,7 @@ def main() -> None:
 	# 左上：第一阶段从零训练的曲线
 	ax = fig.add_subplot(grid[0, 0])
 	first = phases[0]
-	first_epochs = [int(r["epoch"]) for r in first["evals"]]
+	first_epochs = [r["_local_epoch"] for r in first["evals"]]
 	first_all = [pct(int(float(r["test_exact"])), int(float(r["test_total"]))) for r in first["evals"]]
 	first_multi = [pct(int(float(r["multistep_correct"])), int(float(r["multistep_total"]))) for r in first["evals"]]
 	ax.plot(first_epochs, first_all, "o-", color="#dc2626", linewidth=2.4, markersize=5, label="Overall held-out exact")
@@ -187,7 +174,7 @@ def main() -> None:
 	ax.grid(alpha=0.25)
 	ax.set_title("Phase 1: 1M model learns from scratch on full multi-step data")
 	for target in (5, 20, 50, 80, 100):
-		row = next((r for r in first["evals"] if int(r["epoch"]) == target), None)
+		row = next((r for r in first["evals"] if r["_local_epoch"] == target), None)
 		if row is None:
 			continue
 		y = pct(int(float(row["test_exact"])), int(float(row["test_total"])))
@@ -209,7 +196,6 @@ def main() -> None:
 		xs = [r["_global_epoch"] for r in phase["evals"]]
 		ys = [pct(int(float(r["test_exact"])), int(float(r["test_total"]))) for r in phase["evals"]]
 		ax.plot(xs, ys, "o-", color=COLORS[index % len(COLORS)], linewidth=1.8, markersize=5, label=phase["label"])
-	# 历史最佳阶梯线
 	best_values = []
 	running = 0.0
 	for item in all_evals:
@@ -262,10 +248,12 @@ def main() -> None:
 
 	# 右下：最终正式模型的分类正确率
 	ax = fig.add_subplot(grid[1, 1])
-	final_rows = read_log(RUN_OUTPUT / FINAL_LOG)
-	final_row = next((row for row in final_rows if int(row["epoch"]) == FINAL_EPOCH), None)
+	final_row = next(
+		(row for row in rows if str(row["phase"]) == FINAL_PHASE and int(row["phase_epoch"]) == FINAL_EPOCH),
+		None,
+	)
 	if final_row is None:
-		raise SystemExit(f"缺少最终记录：{FINAL_LOG} epoch {FINAL_EPOCH}")
+		raise SystemExit(f"缺少最终记录：phase {FINAL_PHASE} epoch {FINAL_EPOCH}")
 	categories = [
 		("2-num +", "plus_correct", "plus_total"),
 		("2-num -", "minus_correct", "minus_total"),
@@ -308,13 +296,13 @@ def main() -> None:
 
 	fig.suptitle("1M-parameter decoder Transformer trained in pure C  |  1,010,304 parameters  |  d_model 128, 5 layers, 8 heads, d_ff 512", fontsize=15)
 	fig.subplots_adjust(top=0.925, bottom=0.075, left=0.065, right=0.985)
-	fig.savefig(dashboard, bbox_inches="tight")
+	fig.savefig(args.dashboard, bbox_inches="tight")
 	plt.close(fig)
 
 	# ---- 控制台摘要 ----
 	total_epochs = sum(len(phase["rows"]) for phase in phases)
 	total_hours = sum(phase["elapsed_seconds"] for phase in phases) / 3600.0
-	print(f"已写出 {dashboard}")
+	print(f"已写出 {args.dashboard}")
 	print(f"已写出 {eval_csv}")
 	print(f"已写出 {run_csv}")
 	print(f"阶段数={len(phases)}，执行轮数合计={total_epochs}，日志累计训练耗时={total_hours:.2f} 小时")

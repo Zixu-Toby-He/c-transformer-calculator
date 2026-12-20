@@ -2,7 +2,7 @@
 """把分段训练的 CSV 日志按 epoch 偏移合并，供 plot_training.py 绘制完整曲线。
 
 例如：
-	python apps/training/tools/merge_training_logs.py --out apps/training/run/output/training_log.csv apps/training/run/output/training_log_phase1.csv apps/training/run/output/training_log_phase2.csv
+	python apps/training/tools/merge_training_logs.py --out merged.csv phase1.csv phase2.csv
 """
 
 import argparse

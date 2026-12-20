@@ -6,8 +6,9 @@
 #   mingw32-make move       把训练输出模型复制到 apps/predicting/resources
 #   mingw32-make run        在 apps/predicting/run 启动预测程序
 #   mingw32-make data       用 Python 重建扩展数据集（数据已随仓库提供，可选）
+#   mingw32-make docs       用 XeLaTeX 编译 docs/*.tex 为 PDF 文档
 
-.PHONY: all build data train move test run clean distclean evaluate evaluate-verified plot monitor wait-eval visualize-1m
+.PHONY: all build data train move test run clean distclean evaluate evaluate-verified plot monitor wait-eval visualize-1m docs
 
 all: build
 
@@ -49,6 +50,9 @@ wait-eval:
 
 visualize-1m:
 	$(MAKE) -C apps/training visualize-1m
+
+docs:
+	$(MAKE) -C docs all
 
 clean:
 	$(MAKE) -C common_lib clean

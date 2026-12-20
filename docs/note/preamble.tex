@@ -1,0 +1,77 @@
+% 本项目 docs 的共享导言区；请使用 XeLaTeX 或 latexmk -xelatex 编译。
+\usepackage[a4paper,left=2.35cm,right=2.35cm,top=2.55cm,bottom=2.4cm,headheight=15pt]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,longtable,array,tabularx}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+
+\definecolor{linkblue}{RGB}{20,75,140}
+\hypersetup{
+	colorlinks=true,
+	linkcolor=linkblue,
+	urlcolor=linkblue,
+	citecolor=linkblue,
+	bookmarksnumbered=true,
+	pdftitle={\DocTitle},
+	pdfsubject={Transformer 计算器项目文档}
+}
+\urlstyle{same}
+
+\ctexset{
+	section/format=\Large\bfseries\raggedright,
+	subsection/format=\large\bfseries\raggedright,
+	subsubsection/format=\normalsize\bfseries\raggedright
+}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.4em}
+\setlength{\emergencystretch}{3em}
+\renewcommand{\arraystretch}{1.14}
+\setlist[itemize]{leftmargin=2em,itemsep=0.18em,topsep=0.35em}
+\setlist[enumerate]{leftmargin=2em,itemsep=0.18em,topsep=0.35em}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+% 行内代码：\code 不展开下划线、反斜杠等字符；含 # 或 % 的片段可在源文件中单独转义。
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\file}[1]{\nolinkurl{#1}}
+\newcommand{\datafile}[1]{\texttt{docs/实验数据/\detokenize{#1}}}
+\newcommand{\best}[1]{\textbf{#1}}
+
+\lstset{
+	basicstyle=\ttfamily\small,
+	columns=fullflexible,
+	keepspaces=true,
+	breaklines=true,
+	breakatwhitespace=false,
+	frame=single,
+	rulecolor=\color{black!18},
+	backgroundcolor=\color{black!2},
+	framesep=5pt,
+	xleftmargin=1em,
+	xrightmargin=0.3em,
+	aboveskip=0.6em,
+	belowskip=0.6em,
+	showstringspaces=false,
+	numbers=none,
+	extendedchars=true,
+	inputencoding=utf8
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\DocTitle}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancypagestyle{plain}{%
+	\fancyhf{}%
+	\fancyfoot[C]{\small\thepage}%
+	\renewcommand{\headrulewidth}{0pt}%
+}
+
+% 文献式的强调：在带编号的 PDF 中直接打开输出文件。
+\newcommand{\pdflink}[2]{\href{#1}{#2}}

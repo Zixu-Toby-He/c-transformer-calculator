@@ -53,7 +53,8 @@ run/input/stage0_onedigit_threes.txt: resources/stage0_onedigit_threes.txt
 	copy /Y resources\stage0_onedigit_threes.txt run\input\stage0_onedigit_threes.txt
 
 # 默认 1M 模型在完整扩展多步数据上训练；--best-model 保留留出正确率最高的一次评测快照。
-# 训练结束（或手动停止）后把 best_model.bin 覆盖为最终 model.bin；日志与逐轮快照仍在 run/output。
+# 训练结束（或手动停止）后把 best_model.bin 覆盖为最终 model.bin；运行中的日志与快照留在被忽略的 run/output。
+# 已有实验的数据另存于 docs/实验数据/，不在代码目录中自动归档。
 train: all
 	cd run && main.exe --data input/expanded_dataset.txt --model output/model.bin --log output/training_log.csv --best-model output/best_model.bin $(TRAIN_ARGS)
 	if exist run\output\best_model.bin copy /Y run\output\best_model.bin run\output\model.bin
@@ -74,9 +75,9 @@ evaluate-course:
 evaluate-verified:
 	$(PYTHON) tools\evaluate_predictions.py --model "$(EVAL_MODEL)" --data resources\expanded_dataset.txt --split-modulus 500 --set test --verified --list-errors 0
 
-# 用当前 run/output/training_log.csv 生成 docs/training_curve.png
+# 从 docs/实验数据/1m_training_log.csv 的 phase=1 生成 docs/note/figs/training_curve.png
 plot:
-	$(PYTHON) tools\plot_training.py --csv run\output\training_log.csv --out ..\..\docs\training_curve.png
+	$(PYTHON) tools\plot_training.py --phase 1
 
 tools-check:
 	$(PYTHON) -m py_compile tools\generate_dataset.py tools\evaluate_predictions.py tools\plot_training.py tools\prototype.py tools\monitor_training.py tools\merge_training_logs.py tools\visualize_1m_runs.py

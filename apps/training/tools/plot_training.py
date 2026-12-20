@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """把 C 训练器生成的 CSV 日志画成学习曲线；仅是可选的可视化工具。
 
-用法：python apps/training/tools/plot_training.py --csv apps/training/run/output/training_log.csv --out docs/training_curve.png
+用法：python apps/training/tools/plot_training.py --csv docs/实验数据/1m_training_log.csv --phase 1 --out docs/note/figs/training_curve.png
 """
 
 import argparse
@@ -17,15 +17,21 @@ import matplotlib.pyplot as plt
 def main() -> None:
 	root = Path(__file__).resolve().parents[3]
 	parser = argparse.ArgumentParser()
-	parser.add_argument("--csv", type=Path, default=root / "apps" / "training" / "run" / "output" / "training_log.csv")
-	parser.add_argument("--out", type=Path, default=root / "docs" / "training_curve.png")
+	parser.add_argument("--csv", type=Path, default=root / "docs" / "实验数据" / "1m_training_log.csv")
+	parser.add_argument("--phase", default="1", help="选择合并日志中的阶段编号，默认 1（从零训练）")
+	parser.add_argument("--out", type=Path, default=root / "docs" / "note" / "figs" / "training_curve.png")
 	args = parser.parse_args()
 
 	with args.csv.open(encoding="utf-8", newline="") as handle:
 		rows = list(csv.DictReader(handle))
 	if not rows:
 		raise SystemExit("日志中没有数据")
-	epochs = [int(row["epoch"]) for row in rows]
+	if "phase" in rows[0]:
+		rows = [row for row in rows if str(row["phase"]) == str(args.phase)]
+	if not rows:
+		raise SystemExit(f"日志中没有 phase={args.phase} 的数据")
+	epoch_column = "phase_epoch" if "phase_epoch" in rows[0] else "epoch"
+	epochs = [int(row[epoch_column]) for row in rows]
 	losses = [float(row["train_loss"]) for row in rows]
 	eval_rows = [row for row in rows if row["test_total"].strip()]
 
@@ -38,7 +44,7 @@ def main() -> None:
 
 	right = left.twinx()
 	if eval_rows:
-		eval_epochs = [int(row["epoch"]) for row in eval_rows]
+		eval_epochs = [int(row[epoch_column]) for row in eval_rows]
 
 		def accuracy(correct_key: str, total_key: str):
 			return [

@@ -1,0 +1,10 @@
+# xelatex 编译常见中间文件
+*.aux
+*.log
+*.out
+*.toc
+*.xdv
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.synctex(busy)

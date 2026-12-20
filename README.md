@@ -1,6 +1,6 @@
 # 用纯 C 训练一个 Transformer 小型计算器
 
-项目已按 [新结构树.txt](新结构树.txt) 重新组织为 `common_lib` + `apps/training` + `apps/predicting` 三层。核心是一个字符级、仅含解码器的 Transformer；训练、反向传播、模型读写与预测全部为纯 C11 + OpenMP，公共代码编译成 Windows 静态库 `transformer_lib.lib`。
+项目已重新组织为 `common_lib` + `apps/training` + `apps/predicting` 三层。核心是一个字符级、仅含解码器的 Transformer；训练、反向传播、模型读写与预测全部为纯 C11 + OpenMP，公共代码编译成 Windows 静态库 `transformer_lib.lib`。
 
 当前计算器支持：
 
@@ -63,8 +63,8 @@
 .
 ├── Makefile                         根入口：build / test / train / move / run / data / clean
 ├── README.md
-├── 新结构树.txt                     用户给出的目标结构
-├── .gitignore                       忽略 build/ run/ test_exe/ result/ 与 __pycache__，不初始化 Git
+├── LICENSE                          MIT 许可证
+├── .gitignore                       忽略 build/ run/ test_exe/ result/、Python 缓存与 LaTeX 中间文件
 ├── common_lib/
 │   ├── Makefile                     编译静态库和公共测试
 │   ├── *build/                      .o 文件（生成）
@@ -83,7 +83,7 @@
 │   │   ├── *build/  *test_exe/      编译产物
 │   │   ├── resources/               仅数据：dataset.txt、expanded_dataset.txt、stage0_onedigit_threes.txt
 │   │   ├── *run/input/              预处理/复制的数据
-│   │   ├── *run/output/             训练产物 model.bin、training_log.csv（当前已有）
+│   │   ├── *run/output/             临时训练输出（被忽略，不属于版本管理内容）
 │   │   ├── *run/main.exe  *run/transformer_lib.lib
 │   │   ├── tools/                   所有 Python 辅助脚本（数据、复核、画图、原型）
 │   │   ├── source/main/main.c       训练入口
@@ -91,37 +91,43 @@
 │   └── predicting/
 │       ├── Makefile
 │       ├── *build/  *test_exe/
-│       ├── resources/model.bin      当前搬过来的最终权重
+│       ├── resources/model.bin      最终权重（仓库中唯一一份 model.bin）
 │       ├── *run/main.exe  *run/transformer_lib.lib
 │       ├── source/main/main.c       预测入口 + 交互显示（合并原 ui.c）
 │       └── source/tests/test_predictor.c
 └── docs/
-    ├── 学习笔记.md
-    ├── 实验记录.md                  激活与规模对照实验
-    ├── 1M训练总结.md                 1M 模型全阶段总结
-    ├── 1m_training_dashboard.png     1M 全阶段四面板总览
-    ├── 1m_evaluation_summary.csv     所有阶段评测点汇总
-    ├── 1m_run_summary.csv            各阶段配置与最佳结果
-    └── training_curve.png
+    ├── Makefile                     用 XeLaTeX 编译合集文档
+    ├── build_docs.py                Unicode 文件名安全的编译入口
+    ├── note/
+    │   ├── Transformer计算器文档.tex / .pdf   合集：学习笔记 + 实验记录 + 1M 训练总结
+    │   ├── preamble.tex             合集共享的 LaTeX 导言区
+    │   └── figs/                    training_curve.png、1m_training_dashboard.png
+    └── 实验数据/
+        ├── 1m_training_log.csv      五阶段合并训练日志（144 行）
+        ├── 1m_evaluation_summary.csv
+        └── 1m_run_summary.csv
 ```
 
-带 `*` 的目录由构建/运行生成并被 `.gitignore` 忽略。训练资源目录不保存模型或日志；最终模型和日志在 `apps/training/run/output/`，移动到预测端后位于 `apps/predicting/resources/model.bin`。仓库没有初始化 Git。
+带 `*` 的目录由构建/运行生成并被 `.gitignore` 忽略，仓库只保留源代码、输入数据与文档。训练时临时写入 `run/output/`；现有实验的逐轮数据已合并归档到 `docs/实验数据/1m_training_log.csv`，最终权重只保存在 `apps/predicting/resources/model.bin`。代码目录不包含训练日志、控制台记录或额外权重副本。
 
 ## 快速开始
 
-环境：Windows + MinGW-w64（`gcc`、`mingw32-make`）。开发使用 GCC 14.2.0。构建、训练和运行不需要 Python。
+环境：Windows + MinGW-w64（`gcc`、`mingw32-make`）。开发使用 GCC 14.2.0。构建、训练和运行不需要 Python。重新编译 `docs/note/Transformer计算器文档.pdf` 需要 TeX Live（`xelatex`、`latexmk`）和 Python。
 
 ```powershell
 mingw32-make             # 编译公共库、apps 下两个应用、静态库运行副本
 mingw32-make test        # 公共 tokenizer/梯度 + 两个应用自检
 mingw32-make run         # 在 apps/predicting/run 启动交互预测
 
-# 从零训练 1M 模型（120 轮，本机约 9 小时以上），输出到 apps/training/run/output
+# 从零训练 1M 模型（120 轮，本机约 9 小时以上；运行时临时输出到被忽略的 run/output）
 mingw32-make train
 mingw32-make move        # 把训练输出模型复制到 apps/predicting/resources
 
 # 可选：重新生成扩展/课程数据集（需要 Python，数据已随仓库提供）
 mingw32-make data
+
+# 可选：从 .tex 重新生成单一合集 PDF（TeX Live + Python）
+mingw32-make docs
 ```
 
 也可以在子目录中执行 `mingw32-make -C common_lib all`、`mingw32-make -C apps all`、`mingw32-make -C apps/training train`、`mingw32-make -C apps/predicting run`。
@@ -143,7 +149,7 @@ mingw32-make data
 - [expanded_dataset.txt](apps/training/resources/expanded_dataset.txt)：110,001 条完整扩展数据（两数 30,000、三数 20,001、四数 30,000、五数 30,000；随机种子 2026），用于完整验证与后续训练；最长序列 84 token。
 - [stage0_onedigit_threes.txt](apps/training/resources/stage0_onedigit_threes.txt)：39,000 条课程数据（30,000 条两数 + 全部 9,000 种一位数三数），用于复现激活函数与早期规模对照实验；最长序列 27 token。当前最终 1M 模型使用上面的完整扩展数据训练。
 
-所有生成记录按“先算最左边的 `*`；没有 `*` 时从左到右算 `+`/`-`；每一步只替换一个二元运算；所有中间与最终整数在 ±99999 内”构造并逐行校验。词表仍为 18 个字符 token：数字 0～9、`+ - * =`、`@ $ # !`；`#` 是 BOS、`!` 是 EOS、`@` 之后才计算损失。详细说明见 [学习笔记](docs/学习笔记.md)。
+所有生成记录按“先算最左边的 `*`；没有 `*` 时从左到右算 `+`/`-`；每一步只替换一个二元运算；所有中间与最终整数在 ±99999 内”构造并逐行校验。词表仍为 18 个字符 token：数字 0～9、`+ - * =`、`@ $ # !`；`#` 是 BOS、`!` 是 EOS、`@` 之后才计算损失。详细说明见 [Transformer 计算器文档](docs/note/Transformer计算器文档.pdf) 第一章（LaTeX 源文件：[Transformer计算器文档.tex](docs/note/Transformer计算器文档.tex)）。
 
 ## 模型结构与规模
 
@@ -168,7 +174,7 @@ mingw32-make data
 
 ### 激活函数的对照实验
 
-受控条件：课程 39,000 条数据，2 层/64 宽/128 FFN，40 轮、相同种子与优化器。完整数据与复现命令见 [docs/实验记录.md](docs/实验记录.md)。
+受控条件：课程 39,000 条数据，2 层/64 宽/128 FFN，40 轮、相同种子与优化器。完整数据与复现命令见 [Transformer 计算器文档](docs/note/Transformer计算器文档.pdf) 第二章。
 
 | 指标 | ReLU | Softplus，β 从 1 退火到 32 |
 | --- | ---: | ---: |
@@ -205,15 +211,15 @@ mingw32-make data
 | 90 / 100 | 232/243 = 95.47% | 172/183 | 与最佳持平 |
 | 104（独立复核） | 231/243 = 95.06% | 171/183 | 因 CPU 降速停止时的末快照 |
 
-启用精确校验后完整留出集仍是 243/243。**原始 Transformer 自身** 已从旧的 53/243 提升到 **234/243**，两数加、减、乘全对；多步题的 9 个剩余错误主要在两位数四、五数长链。约 1M 参数 + 全量数据长训的效果是明确正向的，详见 [docs/实验记录.md](docs/实验记录.md)。
+启用精确校验后完整留出集仍是 243/243。**原始 Transformer 自身** 已从旧的 53/243 提升到 **234/243**，两数加、减、乘全对；多步题的 9 个剩余错误主要在两位数四、五数长链。约 1M 参数 + 全量数据长训的效果是明确正向的，详见 [Transformer 计算器文档](docs/note/Transformer计算器文档.pdf) 第二章。
 
-12:21–15:10 先从第 80 轮最佳权重以 `max_lr=0.0005` 续训了 10 轮（原计划 42 轮；共享机器 CPU 仍只显示约 6 个核），第 5 轮评测 228/243、第 10 轮 226/243，没有超过 232/243，因此没有替换权重。15:15–15:38 又做了一段更温和的短续训：`max_lr=0.00015`、3 轮、每轮评测。三轮结果为 **233/243、234/243、234/243**，最终采用第 2 轮最佳候选（243 题中原始模型答对 **234 题，96.30%**）。15:40–17:53 将截止时间延至 18:00 后，又从 234/243 权重以 `max_lr=0.00012` 续训 24 轮、每 2 轮评测：第 4、6 轮最高为 234/243，其余为 233 或 232，未超过正式权重，因此最终权重保持不变。18:03–18:50 最后追加了一段 `max_lr=0.00008`、每轮评测的短续训，完成 3 轮、约 47 分钟；三轮为 **234/243、233/243、234/243**，最佳与正式权重持平，没有替换正式权重。各段日志在 `apps/training/run/output/training_log_phase2.csv` 至 `training_log_phase5.csv`；学习曲线仍按第一阶段长训日志绘制，全阶段总览与关键数值可视化见 [docs/1M训练总结.md](docs/1M训练总结.md) 和 [1m_training_dashboard.png](docs/1m_training_dashboard.png)。
+12:21–15:10 先从第 80 轮最佳权重以 `max_lr=0.0005` 续训了 10 轮（原计划 42 轮；共享机器 CPU 仍只显示约 6 个核），第 5 轮评测 228/243、第 10 轮 226/243，没有超过 232/243，因此没有替换权重。15:15–15:38 又做了一段更温和的短续训：`max_lr=0.00015`、3 轮、每轮评测。三轮结果为 **233/243、234/243、234/243**，最终采用第 2 轮最佳候选（243 题中原始模型答对 **234 题，96.30%**）。15:40–17:53 将截止时间延至 18:00 后，又从 234/243 权重以 `max_lr=0.00012` 续训 24 轮、每 2 轮评测：第 4、6 轮最高为 234/243，其余为 233 或 232，未超过正式权重，因此最终权重保持不变。18:03–18:50 最后追加了一段 `max_lr=0.00008`、每轮评测的短续训，完成 3 轮、约 47 分钟；三轮为 **234/243、233/243、234/243**，最佳与正式权重持平，没有替换正式权重。五阶段的逐轮记录合并保存在 [1m_training_log.csv](docs/实验数据/1m_training_log.csv)；全阶段总结与关键数值可视化见 [Transformer 计算器文档](docs/note/Transformer计算器文档.pdf) 第三章和 [1m_training_dashboard.png](docs/note/figs/1m_training_dashboard.png)。
 
 ## 训练流程与配置
 
 当前默认的 `mingw32-make train` 在 [apps/training/Makefile](apps/training/Makefile) 中定义为：1M 模型在完整扩展数据上训练 120 轮，`batch=128`、`max_lr=0.002`、`holdout-mod=500`、`eval-every=5`、`seed=2026`、ReLU；传 `--best-model output/best_model.bin`，新评测创新高时另存最佳权重，训练结束覆盖为 `output/model.bin`。**仓库附带的最终权重**是在第一阶段第 80 轮最佳权重上，以 `max_lr=0.00015`、3 轮、`eval-every=1` 做了低学习率续训后，选取第 2 轮最佳候选得到的；完整重跑第一阶段约 9 小时以上。
 
-公共训练器还支持 `--init-model` 续训、`--activation`、`--softplus-beta-start/end`、`--threads`、`--seed` 等选项，`apps/training/run/main.exe --help` 可查看全部。优化器为 AdamW（β1=0.9、β2=0.999、weight_decay=0.01），全局 L2 梯度裁剪 1.0，OneCycle 学习率，float32，OpenMP。训练日志在 `apps/training/run/output/training_log.csv`，每轮记录 loss、学习率、softplus_beta、耗时、低梯度单元比例及每 5 轮的评测统计。
+公共训练器还支持 `--init-model` 续训、`--activation`、`--softplus-beta-start/end`、`--threads`、`--seed` 等选项，`apps/training/run/main.exe --help` 可查看全部。优化器为 AdamW（β1=0.9、β2=0.999、weight_decay=0.01），全局 L2 梯度裁剪 1.0，OneCycle 学习率，float32，OpenMP。现有五阶段合并训练日志在 [1m_training_log.csv](docs/实验数据/1m_training_log.csv)，每轮记录 loss、学习率、softplus_beta、阶段耗时、低梯度单元比例及评测统计。
 
 梯度检查 [test_gradient.c](common_lib/source/tests/test_gradient.c) 现在同时检查 ReLU 与 Softplus(β=2.5) 两种反向传播，各 17 个参数；全部通过。
 
@@ -224,15 +230,16 @@ mingw32-make data
 mingw32-make evaluate              # 原始模型 + 完整扩展留出集（默认带 --no-verify）
 mingw32-make evaluate-verified     # 开启精确校验后的计算器
 mingw32-make -C apps/training evaluate-course   # 原始模型 + 当前课程留出集
-mingw32-make plot                  # 用最新 training_log.csv 重画 docs/training_curve.png
-mingw32-make visualize-1m          # 汇总全部阶段，生成四面板总览图与 1m_*.csv
+mingw32-make plot                  # 从合并日志 phase 1 重画 docs/note/figs/training_curve.png
+mingw32-make visualize-1m          # 从合并日志重建 docs/note/figs/ 总览图与 docs/实验数据/ 汇总 CSV
+mingw32-make docs                  # 用 XeLaTeX/latexmk 重新编译单一合集 PDF
 ```
 
 `evaluate_predictions.py` 调用真正编译的 `apps/predicting/run/main.exe`，不读取权重做偷算、不进行梯度更新；它默认加 `--no-verify`，只统计原始模型，加 `--verified` 才统计启用校验后的计算器。当前默认交互/单次模式启用校验，因此得到正确推理链和答案；若不想依赖校验层，请始终加 `--no-verify`。
 
 ## 推荐阅读顺序与可改动点
 
-1. [docs/学习笔记.md](docs/学习笔记.md)：先理解 token 序列、嵌入、因果注意力、FFN、损失与反向传播。
+1. [Transformer 计算器文档](docs/note/Transformer计算器文档.pdf)：第一章先理解 token 序列、嵌入、因果注意力、FFN、损失与反向传播；第二、三章是实验记录与 1M 训练总结。源文件为 [Transformer计算器文档.tex](docs/note/Transformer计算器文档.tex)。
 2. `common_lib/source/transformer/src/transformer.c` 的 `block_forward` / `attention_forward`；`common_lib/source/trainer/src/trainer.c` 的 `trainer_loss_and_grad` 与 `trainer_run`。
 3. `common_lib/source/predictor/src/predictor.c` 的 `predictor_predict`、`predictor_solve_exact`，以及 `apps/predicting/source/main/main.c` 的交互显示。
 4. 可改的对照实验：`--activation relu|softplus`、`--softplus-beta-start/end`、`--init-model`、`--seed`、`--threads`；修改 `transformer.h` 的宏后重新编译可测试不同模型规模（需同时调整依赖整除关系的 `HEAD_DIM`）。每次改反向传播后先跑 `mingw32-make test`。
