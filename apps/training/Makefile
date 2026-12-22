@@ -17,7 +17,7 @@ EVAL_MODEL ?= $(abspath ../predicting/resources/model.bin)
 
 INPUT_DATA := run/input/dataset.txt run/input/expanded_dataset.txt run/input/stage0_onedigit_threes.txt
 
-.PHONY: all train test clean distclean data evaluate evaluate-course evaluate-verified plot tools-check prototype monitor wait-eval output-dir visualize-1m
+.PHONY: all train test clean distclean data evaluate evaluate-course evaluate-verified plot tools-check prototype monitor wait-eval output-dir visualize-1m visualize-embeddings
 
 all: output-dir $(INPUT_DATA) run/main.exe $(LIB_RUN)
 
@@ -80,7 +80,7 @@ plot:
 	$(PYTHON) tools\plot_training.py --phase 1
 
 tools-check:
-	$(PYTHON) -m py_compile tools\generate_dataset.py tools\evaluate_predictions.py tools\plot_training.py tools\prototype.py tools\monitor_training.py tools\merge_training_logs.py tools\visualize_1m_runs.py
+	$(PYTHON) -m py_compile tools\generate_dataset.py tools\evaluate_predictions.py tools\plot_training.py tools\prototype.py tools\monitor_training.py tools\merge_training_logs.py tools\visualize_1m_runs.py tools\visualize_token_embeddings.py
 
 prototype:
 	$(PYTHON) tools\prototype.py --epochs 20
@@ -95,6 +95,10 @@ wait-eval:
 # 汇总 1M 模型以来的全部阶段：四面板总览图 + 评测/阶段 CSV
 visualize-1m:
 	$(PYTHON) tools\visualize_1m_runs.py
+
+# 读取最终权重中的 token_embedding，生成 docs/note/figs/token_embeddings.png
+visualize-embeddings:
+	$(PYTHON) tools\visualize_token_embeddings.py
 
 # 训练应用自检：检查公共常量与训练默认配置
 build/test_training_config.o: source/tests/test_training_config.c $(COMMON_HEADERS)

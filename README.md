@@ -246,4 +246,4 @@ mingw32-make docs                  # 用 XeLaTeX/latexmk 重新编译单一合�
 
 ## 可选 Python 工具
 
-所有 Python 脚本都在 [apps/training/tools](apps/training/tools/README.md)：`generate_dataset.py`（数据校验与生成，标准库）、`evaluate_predictions.py`（并行独立复核，标准库）、`plot_training.py`（画单阶段曲线，matplotlib）、`visualize_1m_runs.py`（汇总全部阶段并画四面板总览，matplotlib）、`monitor_training.py`（读取训练进度；`--wait-new-eval` 用于评测事件唤醒，标准库）、`prototype.py`（PyTorch 原型，可选）。`mingw32-make monitor` / `mingw32-make wait-eval` / `mingw32-make visualize-1m` 也已封装。构建、训练、加载和预测都不依赖 Python。
+所有 Python 脚本都在 [apps/training/tools](apps/training/tools/README.md)：`generate_dataset.py`（数据校验与生成，标准库）、`evaluate_predictions.py`（并行独立复核，标准库）、`plot_training.py`（画单阶段曲线，matplotlib）、`visualize_1m_runs.py`（汇总全部阶段并画四面板总览，matplotlib）、`visualize_token_embeddings.py`（从最终权重重画词嵌入热图与 PCA 图，matplotlib/numpy）、`monitor_training.py`（读取训练进度；`--wait-new-eval` 用于评测事件唤醒，标准库）、`prototype.py`（PyTorch 原型，可选）。`mingw32-make monitor` / `mingw32-make wait-eval` / `mingw32-make visualize-1m` 也已封装。构建、训练、加载和预测都不依赖 Python。

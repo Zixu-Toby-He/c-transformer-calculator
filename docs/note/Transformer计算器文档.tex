@@ -13,330 +13,419 @@
 
 \chapter{从代码理解 Transformer：学习笔记}\label{chap:notes}
 
-这份笔记只讲本项目实际用到的部分。读完以后，再对照以下两个源文件，就不会被 GPT 的其他工程细节（KV Cache、FlashAttention、位置插值等）分散注意力：
-\begin{itemize}
-	\item \file{common_lib/source/transformer/src/transformer.c}
-	\item \file{common_lib/source/trainer/src/trainer.c}
-\end{itemize}
+	这份笔记只讲本项目实际用到的部分。读完以后，再对照以下两个源文件，就不会被 GPT 的其他工程细节（KV Cache、FlashAttention、位置插值等）分散注意力：
+	\begin{itemize}
+		\item \file{common_lib/source/transformer/src/transformer.c}
+		\item \file{common_lib/source/trainer/src/trainer.c}
+	\end{itemize}
 
-\section{整体任务：学习“下一个字符是什么”}
+	\section{整体任务：学习“下一个字符是什么”}
 
-给定提示：
+		给定提示：
 
 \begin{lstlisting}
 # 12 + 3 = @
 \end{lstlisting}
 
-希望模型自己续写：
+		希望模型自己续写：
 
 \begin{lstlisting}
 12 + 3 = 15 $ 15 !
 \end{lstlisting}
 
-把空格去掉后，训练样本实际上是：
+		把空格去掉后，训练样本实际上是：
 
 \begin{lstlisting}
 # 1 2 + 3 = @ 1 2 + 3 = 1 5 $ 1 5 !
 \end{lstlisting}
 
-每个字符是一个 token，共 18 种，编号 0--17：
+		每个字符是一个 token，共 18 种，编号 0--17：
 
-\begin{table}[H]
-\centering
-\small
-\begin{tabular}{rrl}
-\toprule
-编号 & 字符 & 含义 \\
-\midrule
-0--9 & \texttt{0}--\texttt{9} & 数字 \\
-10--13 & \code{+ - * =} & 运算符和等号 \\
-14 & \code{@} & 题面结束、推理续写开始 \\
-15 & \code{$} & 推理结束、最终答案开始 \\
-16 & \texttt{\#} & 序列开始（BOS） \\
-17 & \code{!} & 序列结束（EOS） \\
-\bottomrule
-\end{tabular}
-\caption{本项目使用的 18 个字符级 token。}
-\end{table}
+		\begin{table}[H]
+			\centering
+			\small
+			\begin{tabular}{rrl}
+				\toprule
+				编号   & 字符                   & 含义                   \\
+				\midrule
+				0--9   & \texttt{0}--\texttt{9} & 数字                   \\
+				10--13 & \code{+ - * =}         & 运算符和等号           \\
+				14     & \code{@}               & 题面结束、推理续写开始 \\
+				15     & \code{$}               & 推理结束、最终答案开始 \\
+				16     & \texttt{\#}            & 序列开始（BOS）        \\
+				17     & \code{!}               & 序列结束（EOS）        \\
+				\bottomrule
+			\end{tabular}
+			\caption{本项目使用的 18 个字符级 token。}
+		\end{table}
 
-\code{@} 之前的“复述原算式”和 \code{$} 之后的最终答案都是模型生成的。两数题只有一次化简；多步题会把“乘法优先、同级从左到右”的每一步化简都写出来，例如：
-
-\begin{lstlisting}
-6 * 9 + 6 = @ 6 * 9 + 6 = 54 + 6 = 60 $ 60
-\end{lstlisting}
-
-本项目现在支持原始数据中要求的 2--5 个数、只含 \code{+ - *} 且没有括号的算式。第一轮实现曾把范围误缩成两数题；后来扩展了输入解析、数据生成、训练课程和精确校验层。原始 Transformer 与校验层的能力边界见第~\ref{sec:limits}~节。
-
-\section{一个 token 如何变成向量}
-
-对长度为 $T$ 的序列：
-
-\begin{enumerate}
-	\item \textbf{词嵌入}：\code{token_embedding[token_id]} 把每个编号映射成 $D=128$ 维向量（以下数字取当前默认模型；这些尺寸在代码中是宏，可以替换做规模实验）。
-	\item \textbf{位置嵌入}：\code{position_embedding[t]} 让模型知道先后顺序。自注意力本身对排列不敏感，没有位置信息就无法区分 $12-3$ 和 $3-12$。
-	\item \textbf{相加}：第 $t$ 个位置的输入是
-	\[
-		x[t]=\code{token_embedding[token[t]]}+\code{position_embedding[t]}.
-	\]
-\end{enumerate}
-
-于是进入 Transformer 的矩阵形状是 $[T,128]$。$T$ 最大为 128；当前扩展数据集中最长的一条多步推理链有 84 个 token，留有足够空间。
-
-\section{一层 Transformer 做了什么}
-
-代码里的每个 \code{transformer_layer_t} 是一个 \textbf{Pre-LN decoder block}：
-
-\begin{figure}[H]
-\centering
-\small
-\begin{tabular}{c}
-输入 $x$\\[2pt]
-$\Big\downarrow$\\
-$\operatorname{LayerNorm}\to$ 多头因果自注意力 $\to$ 输出投影 $\to\oplus$（加上原始 $x$）\\[2pt]
-$\Big\downarrow$\\
-$\operatorname{LayerNorm}\to$ 前馈网络（$D\to D_{\mathrm{FF}}\to D$，ReLU/Softplus）$\to\oplus$（加上该子层输入）\\[2pt]
-$\Big\downarrow$\\
-输出
-\end{tabular}
-\caption{Pre-LN 解码块的两个子层与残差连接。}
-\end{figure}
-
-写成公式就是在每个位置应用：
-\begin{align*}
-a &= x + \operatorname{MultiHeadAttention}(\operatorname{LayerNorm}(x)),\\
-y &= a + \operatorname{FeedForward}(\operatorname{LayerNorm}(a)).
-\end{align*}
-
-\subsection{层归一化（LayerNorm）}
-
-对每个 token 的 $D=128$ 维向量，求这一向量的均值 $\mu$ 和方差 $\sigma^2$：
-\begin{align*}
-\widehat{x} &= \frac{x-\mu}{\sqrt{\sigma^2+\varepsilon}},\\
-\operatorname{out} &= \gamma\odot\widehat{x}+\beta.
-\end{align*}
-
-$\gamma$、$\beta$ 是可学习参数，$\varepsilon=10^{-5}$ 防止除零。它的作用是稳定训练。代码在 \code{layer_norm_forward} 里同时保存 \code{xhat} 和 \code{rstd} $=1/\sqrt{\sigma^2+\varepsilon}$，反向传播时要用。
-
-\subsection{多头因果自注意力}
-
-先把归一化后的 $X$（形状 $[T,128]$）通过一个 $[384,128]$ 的矩阵，一次性得到三份结果：
-\begin{align*}
-Q &= XW_Q^{\mathsf T}+b_Q && [T,128],\\
-K &= XW_K^{\mathsf T}+b_K && [T,128],\\
-V &= XW_V^{\mathsf T}+b_V && [T,128].
-\end{align*}
-
-这里 $Q$ 是“我在找什么”，$K$ 是“我能提供什么索引”，$V$ 是“我真正携带的内容”。
-
-然后拆成 $H=8$ 个头，每个头只负责 $d_h=128/8=16$ 维。对第 $h$ 个头的第 $i$ 个查询位置：
-\begin{align*}
-s_{ij} &= \frac{Q_{h,i}\cdot K_{h,j}}{\sqrt{d_h}},\qquad j\le i,\\
-P_{ij} &= \frac{\exp(s_{ij})}{\sum_{k\le i}\exp(s_{ik})},\\
-H_{h,i} &= \sum_{j\le i}P_{ij}V_{h,j}.
-\end{align*}
-
-这里有三点很关键：
-\begin{itemize}
-	\item \textbf{除以 $\sqrt{d_h}$}：点积的方差会随维度增大，缩放后 softmax 不容易饱和。
-	\item \textbf{因果遮罩}：只允许 $j\le i$。生成第 $i$ 个位置时不可能看见答案后面的字符。代码中直接在循环里只计算 $j\le i$，未来位置的注意力概率设为 0。
-	\item \textbf{多头}：不同的头可以学习不同的关系。比如一个头关注运算符，一个头关注个位数字；把 8 个头拼接回 128 维后，再经过输出投影 $W_O$（$[128,128]$）融合。增加头数不是复制完整注意力块：在 \code{d_model} 固定时 QKV 总宽度不变，只是把它分成更多、更窄的子空间；若同时增大 \code{d_model}，权重规模才会增长。
-\end{itemize}
-
-在 C 代码里，这个矩阵乘法是 $y=Wx+b$，矩阵采用“输出维 $\times$ 输入维”的行主序布局，所以 $y_o=b_o+\sum_i W_{oi}x_i$。
-
-\subsection{残差连接}
-
-$x\leftarrow x+\text{子层}(\operatorname{LayerNorm}(x))$ 让原始信息和梯度有一条直接的“高速公路”。即使注意力分支刚刚初始化、输出接近 0，也能顺利训练。本项目把注意力和前馈网络的输出投影初始化为 0，起点更接近恒等映射。
-
-\subsection{前馈网络（FFN）}
-
-每个位置独立地经过：
-\[
-D=128\;\longrightarrow\;D_{\mathrm{FF}}=512\;\longrightarrow\;\text{ReLU（或 $\beta$-Softplus）}\;\longrightarrow\;D=128.
-\]
-
-默认激活是 ReLU：反向传播时如果预激活 \code{fc1_pre > 0} 就原样通过梯度，否则该位置梯度为 0。代码同时保留了 Softplus 选项：
-\[
-\operatorname{Softplus}_\beta(x)=\frac{1}{\beta}\ln(1+e^{\beta x}),\qquad
-\frac{\mathrm d}{\mathrm dx}\operatorname{Softplus}_\beta(x)=\sigma(\beta x).
-\]
-训练中可按几何退火逐渐增大 $\beta$ 使其逼近 ReLU。代码保存了预激活 \code{fc1_pre} 与激活值 \code{fc1_act}。注意这里的 FFN 是逐位置计算的，它不混合不同位置的 token；混合位置信息的任务由注意力完成。ReLU/Softplus 的对照结果与实际零梯度比例见 第~\ref{chap:experiments}~章。
-
-\subsection{堆叠、输出投影与权重共享}
-
-本项目默认堆叠 5 层，每层结构相同但不共享参数。最后：
-\begin{align*}
-H &= \operatorname{LayerNorm}(x) && [T,128],\\
-\ell_{t,v} &= H_t\cdot \code{token_embedding[v]}.
-\end{align*}
-
-logits 的形状是 $[T,18]$，位置 $t$ 的 18 个数是“$t$ 下一个位置出现各 token 的分数”。
-
-本项目让输出投影直接复用输入的 \code{token_embedding}，这叫 \textbf{权重共享（weight tying）}：同一个 $[18,128]$ 表既负责把 token 变成向量，也负责把隐含向量变成 18 个分数。它减少了参数，也让梯度的两条路径都累加到同一张表，代码里可以看到 \code{gradient->token_embedding} 先接收输出投影的梯度，再在循环结束时接收输入嵌入的梯度。
-
-\section{损失为什么只算 \texttt{@} 之后}
-
-训练数据先被编码为：
+		\code{@} 之前的“复述原算式”和 \code{$} 之后的最终答案都是模型生成的。两数题只有一次化简；多步题会把“乘法优先、同级从左到右”的每一步化简都写出来，例如：
 
 \begin{lstlisting}
-tokens = [#, 1, 2, +, 3, =, @, 1, 2, +, 3, =, 1, 5, $, 1, 5, !]
-索引      0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15 16 17
+# 6 * 9 + 6 = @ 6 * 9 + 6 = 54 + 6 = 60 $ 60 !
 \end{lstlisting}
+		其含义为“一道题计算$6 \times 9 + 6 = ?$，模型思考$6 \times 9 + 6$这道题，它先计算$6 \times 9 = 54$，然后计算$54 + 6 = 60$，算完了，回答$60$，做题完成”。
 
-模型在位置 $t$ 的输出，目标是 $\mathrm{tokens}[t+1]$：
-\[
-\text{输入 }\mathrm{tokens}[0\ldots T-2]\quad\longrightarrow\quad
-\text{目标 }\mathrm{tokens}[1\ldots T-1].
-\]
+		本项目现在支持原始数据中要求的 2--5 个数、只含 \code{+ - *} 且没有括号的算式。第一轮实现曾把范围误缩成两数题；后来扩展了输入解析、数据生成、训练课程和精确校验层。原始 Transformer 与校验层的能力边界见第~\ref{sec:limits}~节。
 
-如果 \code{@} 在索引 6，那么位置 6 的输出要预测 \code{tokens[7]}，位置 7 的输出要预测 \code{tokens[8]}，一直到位置 16 的输出预测最后的 \code{!}。位置 0--5 的预测目标属于已知题面，不计算损失（代码里 \code{dlogits} 在这些位置保持为 0）。
+	\section{一个 token 如何变成向量}\label{sec:input-representation}
 
-交叉熵公式：
-\[
-\mathcal{L}_t=-\log\operatorname{softmax}(\ell_t)[\mathrm{tokens}[t+1]].
-\]
-一个 batch 的损失是所有被监督 token 的平均值。这样模型把容量用在“生成推理与最终答案、正确结束”上，而不是浪费在学习复述用户刚给它的题面。
+		对长度为 $T$ 的输入序列，每个位置 $t$ 的 token 先经过两张可训练查找表，再把得到的两个向量相加：
+		\begin{equation}\label{eq:embedding}
+			e_t=E[\mathrm{token}_t]\in\mathbb R^D,\qquad
+			p_t=P[t]\in\mathbb R^D,\qquad
+			x_t=e_t+p_t.
+		\end{equation}
+		这里 $E$ 是形状为 $[18,D]$ 的词嵌入矩阵，$P$ 是形状为 $[T_{\max},D]$ 的位置嵌入矩阵，当前 $D=128$、$T_{\max}=128$。把 $T$ 个位置的 $x_t$ 按行堆叠，就得到进入 Transformer 的 $[T,128]$ 矩阵。当前扩展数据中最长的推理链有 84 个 token，不超过 128。
 
-\section{反向传播：梯度如何回到嵌入表}
+		\subsection{词嵌入：从编号查表得到向量}\label{sec:token-embedding}
 
-纯 C 版没有自动求导。\code{trainer_loss_and_grad} 手写了整个计算图的反向过程，按前向的逆序进行：
+			词嵌入矩阵 $E$ 的每一行是一个 token 对应的 128 维向量。这个矩阵不是人工指定的：它在训练开始时随机初始化，随后和其他权重一样，根据损失函数通过反向传播和 AdamW 更新。训练方法见第~\ref{sec:backprop}~节和第~\ref{sec:optimizer}~节；完整的 1M 模型训练流程见第~\ref{sec:fulltraining}~节。按本项目使用的 token 编号，词嵌入就是
+			\begin{equation}\label{eq:token-lookup}
+				e_t=E[\mathrm{token}_t],\qquad E\in\mathbb R^{18\times128}.
+			\end{equation}
+			训练完成后，不同 token 得到不同的向量；这些向量并没有被人工写入“这是数字”或“这是运算符”的规则，而是模型为了降低预测下一个 token 的损失学出来的。并且同一个 $E$ 还会在输出层被复用（见第~\ref{sec:weight-tying}~节）。
 
-\begin{enumerate}
-	\item \textbf{交叉熵 + softmax}：若正确 token 是 $k$，则 $\mathrm d\ell_v=\operatorname{prob}_v-\mathbf{1}[v=k]$。
-	\item \textbf{输出投影与共享权重}：一方面通过 \code{token_embedding} 把梯度传回 $H$，另一方面直接累加输出侧的嵌入表梯度。
-	\item \textbf{最终 LayerNorm}：把 $\mathrm dH$ 传回残差主干。
-	\item \textbf{从最后一层到第一层}，每层依次反传：FFN 第二层 $\to$ 激活导数（ReLU 或 $\sigma(\beta x)$）$\to$ FFN 第一层 $\to$ 第二个 LayerNorm $\to$ 残差相加；随后是注意力输出投影 $\to$ 多头注意力（softmax、QK 点积、V 加权）$\to$ QKV 投影 $\to$ 第一个 LayerNorm $\to$ 残差相加。
-	\item \textbf{输入嵌入}：
-	\begin{itemize}
-		\item 按 token 编号把梯度加到 \code{token_embedding[token]}；
-		\item 按位置把梯度加到 \code{position_embedding[t]}。
-	\end{itemize}
-\end{enumerate}
+			下面展示最终模型中几个真实词向量的前 6 个分量（完整向量有 128 维）：
 
-几个常用矩阵求导规律（都是代码里直接实现的）：
-\begin{align*}
-Y &= XW^{\mathsf T}+b,\\
-\mathrm dX &= \mathrm dY\,W,\\
-\mathrm dW &= \mathrm dY^{\mathsf T}X,\\
-\mathrm db &= \sum_t \mathrm dY_t.
-\end{align*}
+			\begin{table}[htbp]
+				\centering
+				\small
+				\begin{tabular}{lrrrrrrr}
+					\toprule
+						token & 第 0 维 & 第 1 维 & 第 2 维 & 第 3 维 & 第 4 维 & 第 5 维 & $\lVert e_t\rVert_2$ \\
+					\midrule
+						\texttt{0} & $-0.798$ & $+0.100$ & $-0.071$ & $-0.099$ & $-0.503$ & $-0.094$ & 4.413 \\
+						\texttt{1} & $-0.457$ & $-0.040$ & $+0.041$ & $-0.002$ & $-0.139$ & $-0.171$ & 4.146 \\
+						\texttt{9} & $+0.558$ & $-0.007$ & $-0.088$ & $-0.141$ & $-0.160$ & $-0.138$ & 4.109 \\
+						\texttt{+} & $+0.413$ & $+0.066$ & $-0.103$ & $+0.224$ & $+0.665$ & $-0.111$ & 3.749 \\
+						\texttt{-} & $+0.076$ & $+0.037$ & $-0.075$ & $+0.234$ & $+0.636$ & $-0.022$ & 3.827 \\
+						\texttt{*} & $+0.223$ & $+0.379$ & $-0.196$ & $+0.128$ & $-0.212$ & $+0.157$ & 3.676 \\
+						\texttt{=} & $-0.187$ & $-0.161$ & $-0.035$ & $-0.616$ & $-0.376$ & $+0.042$ & 3.467 \\
+						\texttt{@} & $-0.201$ & $-0.015$ & $+0.141$ & $+0.009$ & $-0.468$ & $+0.720$ & 4.587 \\
+						\texttt{!} & $-0.140$ & $+0.508$ & $+0.151$ & $+1.016$ & $+0.320$ & $+0.415$ & 4.655 \\
+					\bottomrule
+				\end{tabular}
+				\caption{最终 1M 模型里几个真实词嵌入的前 6 个分量（共 128 维）与 $L_2$ 范数。}
+				\label{tab:embedding-values}
+			\end{table}
 
-对于 softmax 注意力，若前向 $P=\operatorname{softmax}(S)$、上游梯度是 $\mathrm dP$，则：
-\[
-\mathrm dS_{ij}=P_{ij}\Bigl(\mathrm dP_{ij}-\sum_k P_{ik}\,\mathrm dP_{ik}\Bigr).
-\]
-因为 $S=QK^{\mathsf T}/\sqrt{d_h}$，传给 $Q$、$K$ 时还要乘回 $1/\sqrt{d_h}$。这些实现集中在 \code{attention_backward}、\code{layer_norm_backward} 以及两个线性层辅助函数中。
+			\begin{figure}[htbp]
+				\centering
+				\includegraphics[width=\linewidth]{figs/token_embeddings.png}
+				\caption{最终模型的 18 个词嵌入。左图是完整的 $18\times128$ 数值热图，虚线标出表~\ref{tab:embedding-values} 所列的前 6 维；右图是这些向量在前两个主成分上的投影。两个主成分合计解释 27.3\% 的方差。}
+				\label{fig:embeddings}
+			\end{figure}
 
-\subsection*{为什么需要梯度检查}
+			表~\ref{tab:embedding-values} 和图~\ref{fig:embeddings} 的数值由 \file{apps/training/tools/visualize_token_embeddings.py} 读取最终权重 \file{apps/predicting/resources/model.bin} 后得到：32 字节模型文件头之后紧跟 float 参数数组，数组最前面的 $18\times128$ 个 float 就是词嵌入表。
 
-手写反向传播很容易把转置、缩放或残差分支漏掉。\file{common_lib/source/tests/test_gradient.c} 用中心差分：
-\[
-\frac{\partial L}{\partial\theta}\bigg|_{\text{数值}}
-=\frac{L(\theta+\varepsilon)-L(\theta-\varepsilon)}{2\varepsilon}.
-\]
-对 17 个覆盖词嵌入、位置嵌入、QKV、输出投影、FFN、LayerNorm 的参数分别比较 ReLU 与 Softplus（$\beta=2.5$）的解析梯度与数值梯度。修改反向传播后先运行 \code{mingw32-make test}，通过后再训练，能节省大量找 bug 的时间。
+			从图~\ref{fig:embeddings} 可以读出一些比较弱但可见的倾向：在前两个主成分上，0--9 十个数字落在 PC1 的负侧，全部非数字 token 落在正侧；0--9 两两之间的平均余弦相似度是 0.0126，而数字与非数字之间的平均余弦是 $-0.1495$。较高的相似对包括 \texttt{=}/\texttt{\$}（0.417）、\texttt{+}/\texttt{-}（0.336）以及相邻数字（约 0.22--0.26）。不过，前两轴只解释 27.3\% 的方差，数字内部也并非紧密成团，所以更准确的说法是“存在粗粒度的数字/非数字方向差异”，而不是“学到了很强的语义聚类”。
 
-\section{优化器与调度器}
+		\subsection{位置嵌入：给位置一个可训练向量}\label{sec:position-embedding}
 
-训练使用 AdamW：
-\begin{align*}
-m_t &= \beta_1m_{t-1}+(1-\beta_1)g_t,\\
-v_t &= \beta_2v_{t-1}+(1-\beta_2)g_t^2,\\
-\widehat m_t &= \frac{m_t}{1-\beta_1^t},\qquad
-\widehat v_t = \frac{v_t}{1-\beta_2^t},\\
-\theta_t &= \theta_{t-1}
--\mathrm{lr}\frac{\widehat m_t}{\sqrt{\widehat v_t}+\varepsilon}
--\mathrm{lr}\cdot\lambda\theta_{t-1}.
-\end{align*}
+			仅使用词嵌入时，同一个 token 出现在不同位置会得到完全相同的 $e_t$。因果遮罩只限制了每个位置“能看多早”，并没有直接提供“这里现在是第 $t$ 个位置”的数值信息。因此本项目为每个位置 $t\in\{0,\ldots,127\}$ 也学习一个 $D$ 维向量：
+			\begin{equation}\label{eq:position-lookup}
+				p_t=P[t],\qquad P\in\mathbb R^{128\times128}.
+			\end{equation}
+			这里的 $P$ 同样是随机初始化、随训练更新的参数矩阵，而不是固定的正弦/余弦函数。位置 $t$ 的向量会加到该位置所有 token 的嵌入上，使同一数字或运算符在不同位置拥有不同的输入表示。
 
-本项目 $\beta_1=0.9$、$\beta_2=0.999$、$\varepsilon=10^{-8}$、$\lambda=0.01$，并且先对所有参数求全局 L2 范数，超过 1.0 就整体缩放梯度。学习率采用 OneCycle：前 8\% 步数从 $\mathrm{max\_lr}/25$ 升温到 $\mathrm{max\_lr}$，之后按余弦曲线下降。\code{training_log.csv} 里可以观察到学习率先升后降，损失随之下降。
+		\subsection{词向量与位置向量的组合：为什么相加}\label{sec:embedding-add}
 
-训练器每次只展开一条样本的前向/反向，线程内把梯度累加到一份与模型同大小的缓冲区，batch 结束后再跨线程求和。这样数学上等价于“整个 batch 一起反向传播”，但内存只需保存单条样本的激活，C 代码也更好读。\code{--threads} 使用 OpenMP 并行不同样本；设置 \code{--threads 1} 可以观察单线程行为。
+			本模型采用式~\eqref{eq:embedding} 的逐元素相加。相加保持每个位置仍是一个 $D$ 维向量，可以直接进入残差流；它也符合“词嵌入负责是什么、位置嵌入负责在哪里”的自然分解，让后面的注意力与 FFN 在同一宽度下同时使用这两类信息。
 
-\section{推理：逐 token 自回归}
+			相加不是唯一可行的组合。也可以把 $e_t$ 和 $p_t$ 拼接成 $2D$ 维向量 $[e_t;p_t]$，再乘一个可训练矩阵 $W\in\mathbb R^{D\times2D}$。把 $W$ 分块为 $[A\ \ B]$ 后，得到
+			\begin{equation}
+				x_t=Ae_t+Bp_t+b.
+			\end{equation}
+			但 $Ae_t$ 仍只是一张新的 $18\times D$ 词嵌入表，$Bp_t$ 仍只是一张新的 $T_{\max}\times D$ 位置嵌入表；它们都可以吸收进原有的 $E$、$P$ 中。因此这种线性投影并没有超出“可训练词嵌入 $+$ 可训练位置嵌入”的表达形式，反而多了一组 $2D^2$ 参数和一次矩阵乘法。直接相加更简单、参数更少，所以本项目采用它。
 
-\code{predictor_predict} 的循环是：
-\begin{enumerate}
-	\item 把当前序列输入 Transformer，取最后一个位置的 logits。
-	\item 若温度 $\le 0$，选 logits 最大者（贪心）；若温度 $>0$，按 $\operatorname{softmax}(\ell/T)$ 随机采样。
-	\item 把新 token 加到序列末尾。
-	\item 如果新 token 是 \code{!}，则停止。
-\end{enumerate}
+	\section{一层 Transformer 做了什么}\label{sec:transformer-block}
 
-注意训练时已知正确答案，所以可并行计算所有位置的损失；推理时答案未知，只能一个 token 一个 token 地产生。本项目没有实现 KV Cache，因此每生成一个字符都会重新计算整个前缀。对一百个 token 左右的短序列这仍然够教学使用，也能让代码保持清晰；多步推理的生成过程会比两数题慢。真实大模型会用 KV Cache 复用前面的 Key/Value，减少重复计算。
+		解码块的每一层都接收一个形状为 $[T,D]$ 的矩阵，并输出同样形状的矩阵。图中的每个圆角矩形是一个子层，圆圈 $\oplus$ 表示逐元素相加，虚线是绕过子层的残差路径。
 
-\section{推荐阅读代码的顺序}
-\begin{enumerate}
-	\item \code{common_lib/source/token_str/src/tokenizer.c}：先理解字符串和 0--17 的编号如何互转，以及为什么自动补 \verb|#| 和 \code{!}。
-	\item \code{common_lib/source/transformer/include/transformer.h}：对照尺寸宏与激活枚举，知道每个缓存数组存什么；这些宏可用 \code{-D} 覆盖做规模实验。
-	\item \code{common_lib/source/transformer/src/transformer.c}：按 \code{layer_norm_forward -> attention_forward -> block_forward -> transformer_forward} 读前向，留意 \code{activate} 与 \code{softplus_beta}。
-	\item \code{common_lib/source/trainer/src/trainer.c}：先读 \code{trainer_loss_and_grad} 的注释和顺序，再对照小函数；最后读 \code{trainer_run} 的训练循环、日志和评测。
-	\item \code{common_lib/source/predictor/src/predictor.c}：看 \code{predictor_predict} 如何调用前向并采样，再看 \code{predictor_solve_exact} 怎样独立生成用于校验和修正的标准推理链。
-	\item \code{apps/training/source/main/main.c} 与 \code{apps/predicting/source/main/main.c}：最后看训练参数解析和命令行交互（原 \code{ui.c} 已合并进预测入口）。
-\end{enumerate}
+		\begin{figure}[htbp]
+			\centering
+			\begin{tikzpicture}[
+				>=Stealth,
+				box/.style={draw, rounded corners=2pt, thick, fill=blue!5, minimum width=5.2cm, minimum height=0.72cm, align=center},
+				add/.style={draw, circle, thick, fill=yellow!20, inner sep=1.5pt},
+				arr/.style={->, thick},
+				res/.style={->, thick, dashed, draw=orange!80!black},
+				font=\small
+			]
+				\node (x) at (0,1.45) {输入 $x$（$[T,D]$）};
+				\node[box] (ln1) at (0,0.40) {LayerNorm};
+				\node[box] (attn) at (0,-0.70) {多头因果自注意力};
+				\node[box] (proj) at (0,-1.80) {输出投影 $W_O$};
+				\node[add] (add1) at (0,-2.95) {$+$};
+				\node[box] (ln2) at (0,-4.10) {LayerNorm};
+				\node[box] (ffn) at (0,-5.20) {前馈网络（ReLU / Softplus）};
+				\node[add] (add2) at (0,-6.35) {$+$};
+				\node (y) at (0,-7.35) {输出 $y$（$[T,D]$）};
+				\draw[arr] (x) -- (ln1);
+				\draw[arr] (ln1) -- (attn);
+				\draw[arr] (attn) -- (proj);
+				\draw[arr] (proj) -- (add1);
+				\draw[arr] (add1) -- (ln2);
+				\draw[arr] (ln2) -- (ffn);
+				\draw[arr] (ffn) -- (add2);
+				\draw[arr] (add2) -- (y);
+				% 两条残差旁路：从子层之前分叉，绕过子层后与输出相加
+				\draw[res] (0,0.98) -- (3.25,0.98) -- (3.25,-2.95) -- (add1.east);
+				\draw[res] (0,-3.55) -- (4.20,-3.55) -- (4.20,-6.35) -- (add2.east);
+				\node[anchor=west, text=orange!70!black] at (3.32,-0.70) {残差 $x$};
+				\node[anchor=west, text=orange!70!black] at (4.27,-4.75) {残差 $a$};
+				\node[left] at (0,-3.55) {$a$};
+			\end{tikzpicture}
+			\caption{一个 Pre-LN 解码块。实线箭头是子层内部的顺序数据流，虚线是旁路整个子层的残差连接；$\oplus$ 把子层输出与旁路输入逐元素相加。}
+			\label{fig:preln}
+		\end{figure}
 
-\section{可以自己动手的小实验}
-\begin{itemize}
-	\item 对比 \code{--epochs 10} 和默认轮数的训练日志，观察损失和留出准确率变化；再画图。
-	\item 用 \code{--holdout-mod 10} 留出约 10\% 的题目，比较加法、减法、乘法在“没见过的题”上的泛化差距。
-	\item 固定其他条件，只改 \code{--seed}，看结果是否稳定。
-	\item 把 \code{--temperature} 设为 0.1、0.5、1.0，观察随机采样什么时候开始出现格式错误。温度高时模型不保证仍是合法算式。
-	\item 修改 \code{transformer.h} 的 \code{TRANSFORMER_N_LAYERS} 或 \code{TRANSFORMER_D_MODEL} 做对照，但记得同步调整依赖整除关系的 \code{TRANSFORMER_HEAD_DIM}（\code{D_MODEL} 必须能被 \code{N_HEADS} 整除），并且关注内存和耗时。
-	\item 在 \code{predictor_predict} 打印 \code{predictor->cache->attention_probs}，可以观察训练后的每个头对前文位置的权重；这也是理解注意力最直观的方式。
-\end{itemize}
+		把图中信息写成公式，就是在每个位置应用：
+		\begin{align}\label{eq:preln}
+			a &= x + \operatorname{MultiHeadAttention}(\operatorname{LayerNorm}(x)),\\
+			y &= a + \operatorname{FeedForward}(\operatorname{LayerNorm}(a)).
+		\end{align}
+		这里 $x,a,y$ 的形状都是 $T\times D$，每一行对应一个位置。第一个子层先用 LayerNorm 调整数值尺度，再让每个查询位置通过因果注意力读取它自己以及更早位置的信息；各头的输出拼回 $D$ 维后由 $W_O$ 融合，得到与 $x$ 同形状的修正量并加回 $x$，得到 $a$。第二个子层对 $a$ 再做一次 LayerNorm，然后把同一个两层前馈网络逐个位置地作用于每一行（$D\to D_{\mathrm{FF}}\to D$），最后加回 $a$ 得到 $y$。
 
-\section{这个模型的限制}\label{sec:limits}
+		需要特别区分两种信息混合：LayerNorm 和 FFN 都只沿每个 token 自己的 $D$ 个通道计算，不会把一个位置的信息搬到另一个位置；真正让不同位置交换信息的是多头因果注意力。所谓 Pre-LN，是指把 LayerNorm 放在子层入口（先归一化，再送入注意力或 FFN），而残差路径 $x\to\oplus$ 不经过这些归一化。这使原始向量始终有一条直接的加法通路，深层网络也更容易优化。五个这样的块按相同结构依次堆叠，但每一层都有独立的参数。
 
-当前权重是一个 5 层、宽度 128、8 头、FF 512、约 1,010,304 参数的 Transformer，在完整扩展多步数据上长时间训练后，取第一阶段第 80 轮最佳权重再以低学习率续训 3 轮，采用第 2 轮最佳候选。原始模型在完整扩展留出集 243 题上整题正确 \best{234/243 = 96.30\%}：两数加 22/22、减 19/19、乘 19/19，多步题 174/183 = 95.08\%（3 数 41/41、4 数 67/70、5 数 66/72）。它现在能自己正确续写之前出错的
+		\subsection{层归一化（LayerNorm）}\label{sec:layernorm}
+
+			对每个 token 的 $D=128$ 维向量 $x$，LayerNorm 在这 $D$ 个通道上求均值和方差：
+			\begin{align}
+				\mu &= \frac{1}{D}\sum_{d=0}^{D-1}x_d, \qquad
+				\sigma^2 = \frac{1}{D}\sum_{d=0}^{D-1}(x_d-\mu)^2,\\
+				\widehat{x} &= \frac{x-\mu}{\sqrt{\sigma^2+\varepsilon}},\qquad
+				\operatorname{out} = \boldsymbol{\gamma}\odot\widehat{x}+\boldsymbol{\beta}.
+			\end{align}
+			为什么这样做：减去均值 $\mu$ 消除了每个 token 向量的整体偏移，除以标准差 $\sigma$ 则把各个 token 的通道尺度拉到大约相同的范围，使后续的矩阵乘法和 softmax 不会因为输入整体过大或过小而饱和或梯度消失。注意这里的统计量只在每个 token 自己的 128 个通道上计算，不在 batch 或序列位置上求平均。
+
+			\textbf{关于 $\varepsilon$：}若所有通道相等，则方差为 0，理论上就已经要除以 0；即使方差很小，直接除以它也会把微小数值噪声放大。因此纯数学定义通常写 $\sigma^2>0$ 时的归一化，而工程实现会在分母里加一个很小的正数 $\varepsilon$ 再开方。本项目的宏 \code{TRANSFORMER_LN_EPSILON} 取 $10^{-5}$，它只是一个固定的数值稳定项，不是学习率、Dropout 概率，也不是可训练参数。
+
+			公式中的 \textbf{$\boldsymbol{\gamma}$ 和 $\boldsymbol{\beta}$ 都是长度为 $D=128$ 的向量}，不是标量：$\boldsymbol{\gamma}$ 对 128 个通道分别做缩放，$\boldsymbol{\beta}$ 对每个通道分别做平移，$\odot$ 表示逐元素相乘。它们让网络在归一化后仍能恢复需要的尺度和偏移；本项目初始化为 $\gamma_d=1$、$\beta_d=0$，所以初始时 LayerNorm 就是纯归一化，之后由训练学习合适的值。每一层中的两个 LayerNorm（以及最后的 LayerNorm）都有各自独立的 $\gamma,\beta$。代码在 \code{layer_norm_forward} 中同时保存 \code{xhat} 和 \code{rstd}$=1/\sqrt{\sigma^2+\varepsilon}$，供反向传播使用。
+
+		\subsection{多头因果自注意力}
+
+			先把归一化后的 $X$（形状 $[T,128]$）通过一个 $[384,128]$ 的矩阵，一次性得到三份结果：
+			\begin{align*}
+				Q &= XW_Q^{\mathsf T}+b_Q && [T,128],\\
+				K &= XW_K^{\mathsf T}+b_K && [T,128],\\
+				V &= XW_V^{\mathsf T}+b_V && [T,128].
+			\end{align*}
+
+			这里 $Q$ 是“我在找什么”，$K$ 是“我能提供什么索引”，$V$ 是“我真正携带的内容”。
+
+			然后拆成 $H=8$ 个头，每个头只负责 $d_h=128/8=16$ 维。对第 $h$ 个头的第 $i$ 个查询位置：
+			\begin{align*}
+				s_{ij} &= \frac{Q_{h,i}\cdot K_{h,j}}{\sqrt{d_h}},\qquad j\le i,\\
+				P_{ij} &= \frac{\exp(s_{ij})}{\sum_{k\le i}\exp(s_{ik})},\\
+				H_{h,i} &= \sum_{j\le i}P_{ij}V_{h,j}.
+			\end{align*}
+
+			这里有三点很关键：
+			\begin{itemize}
+				\item \textbf{除以 $\sqrt{d_h}$}：点积的方差会随维度增大，缩放后 softmax 不容易饱和。
+				\item \textbf{因果遮罩}：只允许 $j\le i$。生成第 $i$ 个位置时不可能看见答案后面的字符。代码中直接在循环里只计算 $j\le i$，未来位置的注意力概率设为 0。
+				\item \textbf{多头}：不同的头可以学习不同的关系。比如一个头关注运算符，一个头关注个位数字；把 8 个头拼接回 128 维后，再经过输出投影 $W_O$（$[128,128]$）融合。增加头数不是复制完整注意力块：在 \code{d_model} 固定时 QKV 总宽度不变，只是把它分成更多、更窄的子空间；若同时增大 \code{d_model}，权重规模才会增长。
+			\end{itemize}
+
+			在 C 代码里，这个矩阵乘法是 $y=Wx+b$，矩阵采用“输出维 $\times$ 输入维”的行主序布局，所以 $y_o=b_o+\sum_i W_{oi}x_i$。
+
+		\subsection{残差连接}
+
+			$x\leftarrow x+\text{子层}(\operatorname{LayerNorm}(x))$ 让原始信息和梯度有一条直接的“高速公路”。即使注意力分支刚刚初始化、输出接近 0，也能顺利训练。本项目把注意力和前馈网络的输出投影初始化为 0，起点更接近恒等映射。
+
+		\subsection{前馈网络（FFN）}
+
+			每个位置独立地经过：
+			\begin{equation}
+				D=128\;\longrightarrow\;D_{\mathrm{FF}}=512\;\longrightarrow\;\text{ReLU（或 $\beta$-Softplus）}\;\longrightarrow\;D=128.
+			\end{equation}
+
+			默认激活是 ReLU：反向传播时如果预激活 \code{fc1_pre > 0} 就原样通过梯度，否则该位置梯度为 0。代码同时保留了 Softplus 选项：
+			\begin{equation}
+				\operatorname{Softplus}_\beta(x)=\frac{1}{\beta}\ln(1+e^{\beta x}),\qquad
+				\frac{\mathrm d}{\mathrm dx}\operatorname{Softplus}_\beta(x)=\sigma(\beta x).
+			\end{equation}
+			训练中可按几何退火逐渐增大 $\beta$ 使其逼近 ReLU。代码保存了预激活 \code{fc1_pre} 与激活值 \code{fc1_act}。注意这里的 FFN 是逐位置计算的，它不混合不同位置的 token；混合位置信息的任务由注意力完成。ReLU/Softplus 的对照结果与实际零梯度比例见 第~\ref{chap:experiments}~章。
+
+		\subsection{堆叠、输出投影与权重共享}
+			\label{sec:weight-tying}
+
+			本项目默认堆叠 5 层，每层结构相同但不共享参数。最后：
+			\begin{align*}
+				H &= \operatorname{LayerNorm}(x) && [T,128],\\
+				\ell_{t,v} &= H_t\cdot \code{token_embedding[v]}.
+			\end{align*}
+
+			logits 的形状是 $[T,18]$，位置 $t$ 的 18 个数是“$t$ 下一个位置出现各 token 的分数”。
+
+			本项目让输出投影直接复用输入的 \code{token_embedding}，这叫 \textbf{权重共享（weight tying）}：同一个 $[18,128]$ 表既负责把 token 变成向量，也负责把隐含向量变成 18 个分数。它减少了参数，也让梯度的两条路径都累加到同一张表，代码里可以看到 \code{gradient->token_embedding} 先接收输出投影的梯度，再在循环结束时接收输入嵌入的梯度。
+
+	\section{损失为什么只算 \texttt{@} 之后}
+
+		训练数据先被编码为：
+
 \begin{lstlisting}
-1 + 2 + 3 + 45 = 3 + 3 + 45 = 6 + 45 = 51 $ 51 !
+	tokens = [#, 1, 2, +, 3, =, @, 1, 2, +, 3, =, 1, 5, $, 1, 5, !]
+	索引      0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15 16 17
 \end{lstlisting}
 
-它仍会答错 9 道较长的四/五数题，例如 \code{96 + 56 * 51 * 27}、\code{28 * 43 * 67 - 90}，说明长链与多位数运算尚未达到完全可靠。默认推理端因此在模型续写之后运行确定性的 \code{predictor_solve_exact}：按与训练数据相同的规则生成标准推理链，再和模型输出逐 token 比较。一致时正常显示“模型续写”和答案；不一致时明确标注“模型续写与精确算术不一致”，展示“修正续写”和最终答案。校验器不修改模型、不参与训练，也不会把修正文本伪装成模型输出。\code{--no-verify} 可以关闭它查看原始 Transformer；启用它时完整扩展留出集 243/243 正确，这是计算器应用层的可靠性，不是原始模型的准确率。
+		模型在位置 $t$ 的输出，目标是 $\mathrm{tokens}[t+1]$：
+		\begin{equation}
+			\text{输入 }\mathrm{tokens}[0\ldots T-2]\quad\longrightarrow\quad
+			\text{目标 }\mathrm{tokens}[1\ldots T-1].
+		\end{equation}
 
-关于前馈激活的零梯度比例、$\beta$-退火 Softplus 的对照、旧的小模型规模实验，以及最终 1M 模型 104 轮长训的逐节点结果，见 第~\ref{chap:experiments}~章；对应的训练诊断字段为 CSV 中的 \code{softplus_beta} 与 \code{inactive_percent}。更完整的 1M 全阶段汇总与可视化见 第~\ref{chap:summary}~章。长训后 ReLU 的低梯度单元比例达到约 95\%，但模型依然持续改善，说明“激活稀疏比例”不能单独用来判断训练是否受限。
+		如果 \code{@} 在索引 6，那么位置 6 的输出要预测 \code{tokens[7]}，位置 7 的输出要预测 \code{tokens[8]}，一直到位置 16 的输出预测最后的 \code{!}。位置 0--5 的预测目标属于已知题面，不计算损失（代码里 \code{dlogits} 在这些位置保持为 0）。
 
-\chapter{激活函数与模型规模对照实验}\label{chap:experiments}
+		交叉熵公式：
+		\begin{equation}
+			\mathcal{L}_t=-\log\operatorname{softmax}(\ell_t)[\mathrm{tokens}[t+1]].
+		\end{equation}
+		一个 batch 的损失是所有被监督 token 的平均值。这样模型把容量用在“生成推理与最终答案、正确结束”上，而不是浪费在学习复述用户刚给它的题面。
 
-所有数字来自本项目纯 C 训练器的真实日志。前两节的实验数据为 \file{apps/training/resources/stage0_onedigit_threes.txt}（30,000 条两数题 + 9,000 条一位数三数题），默认 \code{--holdout-mod 100} 留出 391 题；除表中列出的变量外，均使用 20 个 OpenMP 线程、float32、AdamW、同一随机种子 2026、\code{batch=128}。留出题从未参与梯度更新。
+	\section{反向传播：梯度如何回到嵌入表}\label{sec:backprop}
 
-说明：本章第 1、2 节是决定最终架构之前的对照。当时默认模型为 2 层 / 宽度 64 / FF 128（70,272 参数），第~\ref{sec:scale}~节的扩大模型由编译期宏临时构建为 3 层 / 宽度 96 / FF 256（275,616 参数）。现在的默认模型已升级为宽度 128、5 层、8 头、FF 512（1,010,304 参数）；所有架构常量仍可用 \code{-DTRANSFORMER_...} 覆盖。
+		纯 C 版没有自动求导。\code{trainer_loss_and_grad} 手写了整个计算图的反向过程，按前向的逆序进行：
 
-“低梯度单元”指前馈网络 \code{fc1} 中激活导数小于 0.01 的神经元比例。ReLU 的导数是 0 或 1，因此该比例就是本次前向中落在负半轴、梯度为 0 的单元比例；它是\textbf{按 batch 统计的激活稀疏度}，不等于“整个训练集上永远不激活的永久死亡神经元比例”。
+		\begin{enumerate}
+			\item \textbf{交叉熵 + softmax}：若正确 token 是 $k$，则 $\mathrm d\ell_v=\operatorname{prob}_v-\mathbf{1}[v=k]$。
+			\item \textbf{输出投影与共享权重}：一方面通过 \code{token_embedding} 把梯度传回 $H$，另一方面直接累加输出侧的嵌入表梯度。
+			\item \textbf{最终 LayerNorm}：把 $\mathrm dH$ 传回残差主干。
+			\item \textbf{从最后一层到第一层}，每层依次反传：FFN 第二层 $\to$ 激活导数（ReLU 或 $\sigma(\beta x)$）$\to$ FFN 第一层 $\to$ 第二个 LayerNorm $\to$ 残差相加；随后是注意力输出投影 $\to$ 多头注意力（softmax、QK 点积、V 加权）$\to$ QKV 投影 $\to$ 第一个 LayerNorm $\to$ 残差相加。
+			\item \textbf{输入嵌入}：
+			\begin{itemize}
+				\item 按 token 编号把梯度加到 \code{token_embedding[token]}；
+				\item 按位置把梯度加到 \code{position_embedding[t]}。
+			\end{itemize}
+		\end{enumerate}
 
-\section{ReLU 与 \texorpdfstring{$\beta$}{β}-退火 Softplus}\label{sec:relu}
+		几个常用矩阵求导规律（都是代码里直接实现的）：
+		\begin{align*}
+			Y &= XW^{\mathsf T}+b,\\
+			\mathrm dX &= \mathrm dY\,W,\\
+			\mathrm dW &= \mathrm dY^{\mathsf T}X,\\
+			\mathrm db &= \sum_t \mathrm dY_t.
+		\end{align*}
 
-两者均为当时默认的基础模型规模：2 层、\code{d_model=64}、4 头、\code{d_ff=128}、70,272 参数。训练 40 轮，\code{max_lr=0.003}。
+		对于 softmax 注意力，若前向 $P=\operatorname{softmax}(S)$、上游梯度是 $\mathrm dP$，则：
+		\begin{equation}
+			\mathrm dS_{ij}=P_{ij}\Bigl(\mathrm dP_{ij}-\sum_k P_{ik}\,\mathrm dP_{ik}\Bigr).
+		\end{equation}
+		因为 $S=QK^{\mathsf T}/\sqrt{d_h}$，传给 $Q$、$K$ 时还要乘回 $1/\sqrt{d_h}$。这些实现集中在 \code{attention_backward}、\code{layer_norm_backward} 以及两个线性层辅助函数中。
 
-\begin{table}[H]
-\centering
-\small
-\begin{tabularx}{\linewidth}{Yrr}
-\toprule
-指标 & ReLU & Softplus，$\beta\colon1\to32$ 几何退火 \\
-\midrule
-40 轮耗时 & 110.6 s & 459.3 s \\
-最终训练损失（token 平均） & 0.0266 & 0.0243 \\
-整题正确率（391 题） & \best{335/391 = 85.68\%} & 324/391 = 82.86\% \\
-两数 $+$ / $-$ / $*$ & 97/97，99/99，43/98 & 97/97，97/99，37/98 \\
-一位数三数多步 & 96/97 & 93/97 \\
-前 10 轮的低梯度单元 & 77.0\% & 63.6\%（$\beta=2.38$） \\
-第 40 轮的低梯度单元 & 79.2\% & 83.4\%（$\beta=32$） \\
-\bottomrule
-\end{tabularx}
-\caption{ReLU 与 $\beta$-退火 Softplus 的 40 轮受控对照。}
-\end{table}
+		\subsection*{为什么需要梯度检查}
 
-\subsection*{结论}
+			手写反向传播很容易把转置、缩放或残差分支漏掉。\file{common_lib/source/tests/test_gradient.c} 用中心差分：
+			\[
+			\frac{\partial L}{\partial\theta}\bigg|_{\text{数值}}
+			=\frac{L(\theta+\varepsilon)-L(\theta-\varepsilon)}{2\varepsilon}.
+			\]
+			对 17 个覆盖词嵌入、位置嵌入、QKV、输出投影、FFN、LayerNorm 的参数分别比较 ReLU 与 Softplus（$\beta=2.5$）的解析梯度与数值梯度。修改反向传播后先运行 \code{mingw32-make test}，通过后再训练，能节省大量找 bug 的时间。
 
-\begin{enumerate}
-	\item 40 轮时 ReLU 的前馈激活约有 77\%～80\% 落在负半轴、局部梯度为 0，但模型仍然学得动；剩余的活跃单元、注意力和残差路径提供了足够的梯度。由于每个 batch 都会重新采样不同样本，这个比例也不能直接当成“永久死亡神经元比例”。
-	\item Softplus 在 $\beta$ 较小时确实让低梯度单元更少（第 10 轮 63.6\%），最终训练损失也略低；但留出整题正确率反而低 2.82 个百分点。
-	\item $\beta$ 退火到 32 后，Softplus 的导数在负半轴也只有约 $e^{-32|x|}$，绝大多数负激活单元同样被归入低梯度，数值上已接近 ReLU，但每个前馈单元都要调用 \code{log1p}/\code{exp}，反向也要调用 \code{exp}，40 轮实际墙钟时间约为 ReLU 的 4.15 倍。
-	\item 因此在这个模型、这个数据与预算下，\textbf{ReLU 的零区间并不是主要制约因素}；$\beta$-退火 Softplus 是一个合理的数值稳定技巧，但没有带来足以抵消额外计算成本的收益。它不是本次训练中隐藏已实现的机制；代码现在同时支持两种方式，默认仍为 ReLU。
-\end{enumerate}
+	\section{优化器与调度器}\label{sec:optimizer}
 
-复现命令如下。当时运行按 D64/D128L2 宏编译的 \code{main.exe}；现在需在编译时加以下宏才能复现这一节的小模型：
+		训练使用 AdamW：
+		\begin{align*}
+			m_t &= \beta_1m_{t-1}+(1-\beta_1)g_t,\\
+			v_t &= \beta_2v_{t-1}+(1-\beta_2)g_t^2,\\
+			\widehat m_t &= \frac{m_t}{1-\beta_1^t},\qquad
+			\widehat v_t = \frac{v_t}{1-\beta_2^t},\\
+			\theta_t &= \theta_{t-1}
+			-\mathrm{lr}\frac{\widehat m_t}{\sqrt{\widehat v_t}+\varepsilon}
+			-\mathrm{lr}\cdot\lambda\theta_{t-1}.
+		\end{align*}
+
+		本项目 $\beta_1=0.9$、$\beta_2=0.999$、$\varepsilon=10^{-8}$、$\lambda=0.01$，并且先对所有参数求全局 L2 范数，超过 1.0 就整体缩放梯度。学习率采用 OneCycle：前 8\% 步数从 $\mathrm{max\_lr}/25$ 升温到 $\mathrm{max\_lr}$，之后按余弦曲线下降。\code{1m_training_log.csv} 里可以观察到学习率先升后降，损失随之下降。
+
+		训练器每次只展开一条样本的前向/反向，线程内把梯度累加到一份与模型同大小的缓冲区，batch 结束后再跨线程求和。这样数学上等价于“整个 batch 一起反向传播”，但内存只需保存单条样本的激活，C 代码也更好读。\code{--threads} 使用 OpenMP 并行不同样本；设置 \code{--threads 1} 可以观察单线程行为。
+
+	\section{推理：逐 token 自回归}
+
+		\code{predictor_predict} 的循环是：
+			\begin{enumerate}
+				\item 把当前序列输入 Transformer，取最后一个位置的 logits。
+				\item 若温度 $\le 0$，选 logits 最大者（贪心）；若温度 $>0$，按 $\operatorname{softmax}(\ell/T)$ 随机采样。
+				\item 把新 token 加到序列末尾。
+				\item 如果新 token 是 \code{!}，则停止。
+			\end{enumerate}
+
+		注意训练时已知正确答案，所以可并行计算所有位置的损失；推理时答案未知，只能一个 token 一个 token 地产生。本项目没有实现 KV Cache，因此每生成一个字符都会重新计算整个前缀。对一百个 token 左右的短序列这仍然够教学使用，也能让代码保持清晰；多步推理的生成过程会比两数题慢。真实大模型会用 KV Cache 复用前面的 Key/Value，减少重复计算。
+
+	\section{推荐阅读代码的顺序}
+		\begin{enumerate}
+			\item \code{common_lib/source/token_str/src/tokenizer.c}：先理解字符串和 0--17 的编号如何互转，以及为什么自动补 \verb|#| 和 \code{!}。
+			\item \code{common_lib/source/transformer/include/transformer.h}：对照尺寸宏与激活枚举，知道每个缓存数组存什么；这些宏可用 \code{-D} 覆盖做规模实验。
+			\item \code{common_lib/source/transformer/src/transformer.c}：按 \code{layer_norm_forward -> attention_forward -> block_forward -> transformer_forward} 读前向，留意 \code{activate} 与 \code{softplus_beta}。
+			\item \code{common_lib/source/trainer/src/trainer.c}：先读 \code{trainer_loss_and_grad} 的注释和顺序，再对照小函数；最后读 \code{trainer_run} 的训练循环、日志和评测。
+			\item \code{common_lib/source/predictor/src/predictor.c}：看 \code{predictor_predict} 如何调用前向并采样，再看 \code{predictor_solve_exact} 怎样独立生成用于校验和修正的标准推理链。
+			\item \code{apps/training/source/main/main.c} 与 \code{apps/predicting/source/main/main.c}：最后看训练参数解析和命令行交互（原 \code{ui.c} 已合并进预测入口）。
+		\end{enumerate}
+
+	\section{可以自己动手的小实验}
+		\begin{itemize}
+			\item 对比 \code{--epochs 10} 和默认轮数的训练日志，观察损失和留出准确率变化；再画图。
+			\item 用 \code{--holdout-mod 10} 留出约 10\% 的题目，比较加法、减法、乘法在“没见过的题”上的泛化差距。
+			\item 固定其他条件，只改 \code{--seed}，看结果是否稳定。
+			\item 把 \code{--temperature} 设为 0.1、0.5、1.0，观察随机采样什么时候开始出现格式错误。温度高时模型不保证仍是合法算式。
+			\item 修改 \code{transformer.h} 的 \code{TRANSFORMER_N_LAYERS} 或 \code{TRANSFORMER_D_MODEL} 做对照，但记得同步调整依赖整除关系的 \code{TRANSFORMER_HEAD_DIM}（\code{D_MODEL} 必须能被 \code{N_HEADS} 整除），并且关注内存和耗时。
+			\item 在 \code{predictor_predict} 打印 \code{predictor->cache->attention_probs}，可以观察训练后的每个头对前文位置的权重；这也是理解注意力最直观的方式。
+		\end{itemize}
+
+	\section{这个模型的限制}\label{sec:limits}
+
+		当前权重是一个 5 层、宽度 128、8 头、FF 512、约 1,010,304 参数的 Transformer，在完整扩展多步数据上长时间训练后，取第一阶段第 80 轮最佳权重再以低学习率续训 3 轮，采用第 2 轮最佳候选。原始模型在完整扩展留出集 243 题上整题正确 \best{234/243 = 96.30\%}：两数加 22/22、减 19/19、乘 19/19，多步题 174/183 = 95.08\%（3 数 41/41、4 数 67/70、5 数 66/72）。它现在能自己正确续写之前出错的
+		\begin{lstlisting}
+			1 + 2 + 3 + 45 = 3 + 3 + 45 = 6 + 45 = 51 $ 51 !
+		\end{lstlisting}
+
+		它仍会答错 9 道较长的四/五数题，例如 \code{96 + 56 * 51 * 27}、\code{28 * 43 * 67 - 90}，说明长链与多位数运算尚未达到完全可靠。默认推理端因此在模型续写之后运行确定性的 \code{predictor_solve_exact}：按与训练数据相同的规则生成标准推理链，再和模型输出逐 token 比较。一致时正常显示“模型续写”和答案；不一致时明确标注“模型续写与精确算术不一致”，展示“修正续写”和最终答案。校验器不修改模型、不参与训练，也不会把修正文本伪装成模型输出。\code{--no-verify} 可以关闭它查看原始 Transformer；启用它时完整扩展留出集 243/243 正确，这是计算器应用层的可靠性，不是原始模型的准确率。
+
+		关于前馈激活的零梯度比例、$\beta$-退火 Softplus 的对照、旧的小模型规模实验，以及最终 1M 模型 104 轮长训的逐节点结果，见 第~\ref{chap:experiments}~章；对应的训练诊断字段为 CSV 中的 \code{softplus_beta} 与 \code{inactive_percent}。更完整的 1M 全阶段汇总与可视化见 第~\ref{chap:summary}~章。长训后 ReLU 的低梯度单元比例达到约 95\%，但模型依然持续改善，说明“激活稀疏比例”不能单独用来判断训练是否受限。
+
+	\chapter{激活函数与模型规模对照实验}\label{chap:experiments}
+
+		所有数字来自本项目纯 C 训练器的真实日志。前两节的实验数据为 \file{apps/training/resources/stage0_onedigit_threes.txt}（30,000 条两数题 + 9,000 条一位数三数题），默认 \code{--holdout-mod 100} 留出 391 题；除表中列出的变量外，均使用 20 个 OpenMP 线程、float32、AdamW、同一随机种子 2026、\code{batch=128}。留出题从未参与梯度更新。
+
+		说明：本章第 1、2 节是决定最终架构之前的对照。当时默认模型为 2 层 / 宽度 64 / FF 128（70,272 参数），第~\ref{sec:scale}~节的扩大模型由编译期宏临时构建为 3 层 / 宽度 96 / FF 256（275,616 参数）。现在的默认模型已升级为宽度 128、5 层、8 头、FF 512（1,010,304 参数）；所有架构常量仍可用 \code{-DTRANSFORMER_...} 覆盖。
+
+		“低梯度单元”指前馈网络 \code{fc1} 中激活导数小于 0.01 的神经元比例。ReLU 的导数是 0 或 1，因此该比例就是本次前向中落在负半轴、梯度为 0 的单元比例；它是\textbf{按 batch 统计的激活稀疏度}，不等于“整个训练集上永远不激活的永久死亡神经元比例”。
+
+		\section{ReLU 与 \texorpdfstring{$\beta$}{β}-退火 Softplus}\label{sec:relu}
+
+			两者均为当时默认的基础模型规模：2 层、\code{d_model=64}、4 头、\code{d_ff=128}、70,272 参数。训练 40 轮，\code{max_lr=0.003}。
+
+			\begin{table}[H]
+				\centering
+				\small
+				\begin{tabularx}{\linewidth}{Yrr}
+					\toprule
+						指标                       & ReLU                     & Softplus，$\beta\colon1\to32$ 几何退火 \\
+					\midrule
+						40 轮耗时                  & 110.6 s                  & 459.3 s \\
+						最终训练损失（token 平均） & 0.0266                   & 0.0243 \\
+						整题正确率（391 题）       & \best{335/391 = 85.68\%} & 324/391 = 82.86\% \\
+						两数 $+$ / $-$ / $*$       & 97/97，99/99，43/98      & 97/97，97/99，37/98 \\
+						一位数三数多步             & 96/97                    & 93/97 \\
+						前 10 轮的低梯度单元       & 77.0\%                   & 63.6\%（$\beta=2.38$） \\
+						第 40 轮的低梯度单元       & 79.2\%                   & 83.4\%（$\beta=32$） \\
+					\bottomrule
+				\end{tabularx}
+				\caption{ReLU 与 $\beta$-退火 Softplus 的 40 轮受控对照。}
+			\end{table}
+
+			\subsection*{结论}
+
+				\begin{enumerate}
+					\item 40 轮时 ReLU 的前馈激活约有 77\%～80\% 落在负半轴、局部梯度为 0，但模型仍然学得动；剩余的活跃单元、注意力和残差路径提供了足够的梯度。由于每个 batch 都会重新采样不同样本，这个比例也不能直接当成“永久死亡神经元比例”。
+					\item Softplus 在 $\beta$ 较小时确实让低梯度单元更少（第 10 轮 63.6\%），最终训练损失也略低；但留出整题正确率反而低 2.82 个百分点。
+					\item $\beta$ 退火到 32 后，Softplus 的导数在负半轴也只有约 $e^{-32|x|}$，绝大多数负激活单元同样被归入低梯度，数值上已接近 ReLU，但每个前馈单元都要调用 \code{log1p}/\code{exp}，反向也要调用 \code{exp}，40 轮实际墙钟时间约为 ReLU 的 4.15 倍。
+					\item 因此在这个模型、这个数据与预算下，\textbf{ReLU 的零区间并不是主要制约因素}；$\beta$-退火 Softplus 是一个合理的数值稳定技巧，但没有带来足以抵消额外计算成本的收益。它不是本次训练中隐藏已实现的机制；代码现在同时支持两种方式，默认仍为 ReLU。
+				\end{enumerate}
+
+				复现命令如下。当时运行按 D64/D128L2 宏编译的 \code{main.exe}；现在需在编译时加以下宏才能复现这一节的小模型：
 
 \begin{lstlisting}
 -DTRANSFORMER_D_MODEL=64 -DTRANSFORMER_N_HEADS=4 -DTRANSFORMER_N_LAYERS=2 -DTRANSFORMER_D_FF=128
@@ -347,267 +436,267 @@ main.exe --data input/stage0_onedigit_threes.txt --model exp/relu40.bin --log ex
 main.exe --data input/stage0_onedigit_threes.txt --model exp/softplus40.bin --log exp/softplus40.csv --epochs 40 --batch 128 --lr 0.003 --weight-decay 0.01 --holdout-mod 100 --eval-every 10 --seed 2026 --threads 0 --activation softplus --softplus-beta-start 1 --softplus-beta-end 32
 \end{lstlisting}
 
-对应的逐轮 \code{softplus_beta} 与 \code{inactive_percent} 记录见训练器输出的 CSV。
+				对应的逐轮 \code{softplus_beta} 与 \code{inactive_percent} 记录见训练器输出的 CSV。
 
-\section{扩大模型规模的初步对照}\label{sec:scale}
+		\section{扩大模型规模的初步对照}\label{sec:scale}
 
-通过 \code{transformer.h} 的编译期宏，把模型改为 3 层、\code{d_model=96}、4 头、\code{d_ff=256}，共 \best{275,616 参数}（约原来的 3.9 倍），在相同课程数据上以 ReLU 训练 20 轮：
+			通过 \code{transformer.h} 的编译期宏，把模型改为 3 层、\code{d_model=96}、4 头、\code{d_ff=256}，共 \best{275,616 参数}（约原来的 3.9 倍），在相同课程数据上以 ReLU 训练 20 轮：
 
-\begin{table}[H]
-\centering
-\small
-\begin{tabularx}{\linewidth}{Yrr}
-\toprule
-指标 & 原模型（70,272 参数） & 扩大模型（275,616 参数） \\
-\midrule
-训练轮数 & 20 & 20 \\
-耗时 & 52.5 s & 209.2 s \\
-训练损失 & 0.0561 & 0.0227 \\
-整题正确率 & 296/391 = 75.70\% & \best{336/391 = 85.93\%} \\
-两数 $+$ / $-$ / $*$ & 95/97，80/99，29/98 & 97/97，97/99，47/98 \\
-一位数三数多步 & 92/97 & 95/97 \\
-低梯度单元 & 79.3\% & 83.0\% \\
-\bottomrule
-\end{tabularx}
-\caption{相同课程数据与训练轮数下的规模对照。}
-\end{table}
+			\begin{table}[H]
+				\centering
+				\small
+				\begin{tabularx}{\linewidth}{Yrr}
+					\toprule
+						指标 & 原模型（70,272 参数） & 扩大模型（275,616 参数） \\
+					\midrule
+						训练轮数 & 20 & 20 \\
+						耗时 & 52.5 s & 209.2 s \\
+						训练损失 & 0.0561 & 0.0227 \\
+						整题正确率 & 296/391 = 75.70\% & \best{336/391 = 85.93\%} \\
+						两数 $+$ / $-$ / $*$ & 95/97，80/99，29/98 & 97/97，97/99，47/98 \\
+						一位数三数多步 & 92/97 & 95/97 \\
+						低梯度单元 & 79.3\% & 83.0\% \\
+					\bottomrule
+				\end{tabularx}
+				\caption{相同课程数据与训练轮数下的规模对照。}
+			\end{table}
 
-作为参照，原小模型训练到 40 轮才能达到 335/391 = 85.68\%，耗时 110.6 s。也就是说，扩大模型让\textbf{单位优化步的拟合能力明显增强}（20 轮就达到小模型 40 轮的水平），但每轮耗时约增至 4 倍，因此同墙钟预算下并未比小模型更划算；扩大模型的低梯度比例也没有降低，说明它学习得更好不是因为“复活了更多 ReLU”，而主要是参数容量增加。
+			作为参照，原小模型训练到 40 轮才能达到 335/391 = 85.68\%，耗时 110.6 s。也就是说，扩大模型让\textbf{单位优化步的拟合能力明显增强}（20 轮就达到小模型 40 轮的水平），但每轮耗时约增至 4 倍，因此同墙钟预算下并未比小模型更划算；扩大模型的低梯度比例也没有降低，说明它学习得更好不是因为“复活了更多 ReLU”，而主要是参数容量增加。
 
-这次课程对照说明：扩大模型能明显提高单位优化步的拟合能力，值得作为学习更长多步模式的方向，但必须配合足够训练预算。
+			这次课程对照说明：扩大模型能明显提高单位优化步的拟合能力，值得作为学习更长多步模式的方向，但必须配合足够训练预算。
 
-\section{最终 1M 模型在完整多步数据上的长训}\label{sec:longtrain}
+		\section{最终 1M 模型在完整多步数据上的长训}\label{sec:longtrain}\label{sec:fulltraining}
 
-选定结构：\best{5 层、\code{d_model=128}、8 头（每头 16 维）、\code{d_ff=512}、最大序列 128、ReLU}。按公式
-\[
-P=D(V+T+2)+L\bigl(4D^2+2D\cdot\mathrm{FF}+9D+\mathrm{FF}\bigr)
-\]
-得到 \best{1,010,304 个可训练参数}；每层 MLP 为 4 倍宽，5 层足以覆盖最多 4 次化简再输出结果。
+			选定结构：\best{5 层、\code{d_model=128}、8 头（每头 16 维）、\code{d_ff=512}、最大序列 128、ReLU}。按公式
+			\begin{equation}
+				P=D(V+T+2)+L\bigl(4D^2+2D\cdot\mathrm{FF}+9D+\mathrm{FF}\bigr)
+			\end{equation}
+			得到 \best{1,010,304 个可训练参数}；每层 MLP 为 4 倍宽，5 层足以覆盖最多 4 次化简再输出结果。
 
-数据用 \file{apps/training/resources/expanded_dataset.txt} 的完整扩展集（\code{--holdout-mod 500}：训练 109,758、测试 243，测试包含两数 60 题与多步 183 题）。从随机初始化开始，\code{batch=128}、\code{max_lr=0.002}、OneCycle、seed 2026、ReLU、20 个 OpenMP 线程；计划 120 轮，每轮保存快照，每 5 轮做完整留出评测并用 \code{--best-model} 保存最佳权重。训练到第 104 轮时机器从约 20 个核降到约 6.5 个核（单轮从约 290 秒变为 700 秒以上），为在 15:00 前收尾停止长训；第一阶段评测最优为 \best{第 80 轮快照（232/243）}。
+			数据用 \file{apps/training/resources/expanded_dataset.txt} 的完整扩展集（\code{--holdout-mod 500}：训练 109,758、测试 243，测试包含两数 60 题与多步 183 题）。从随机初始化开始，\code{batch=128}、\code{max_lr=0.002}、OneCycle、seed 2026、ReLU、20 个 OpenMP 线程；计划 120 轮，每轮保存快照，每 5 轮做完整留出评测并用 \code{--best-model} 保存最佳权重。训练到第 104 轮时机器从约 20 个核降到约 6.5 个核（单轮从约 290 秒变为 700 秒以上），为在 15:00 前收尾停止长训；第一阶段评测最优为 \best{第 80 轮快照（232/243）}。
 
-\begin{table}[htbp]
-\centering
-\small
-\begin{tabularx}{\linewidth}{r>{\centering\arraybackslash}p{3.1cm}>{\centering\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}X}
-\toprule
-轮数 & 整体整题正确率 & 多步题正确率 & 3 数 / 4 数 / 5 数 \\
-\midrule
-5 & 95/243 = 39.09\% & 50/183 = 27.32\% & 18/41 / 24/70 / 8/72 \\
-10 & 141/243 = 58.02\% & 93/183 = 50.82\% & 27/41 / 45/70 / 21/72 \\
-15 & 152/243 = 62.55\% & 100/183 = 54.64\% & 26/41 / 45/70 / 29/72 \\
-20 & 175/243 = 72.02\% & 120/183 = 65.57\% & 30/41 / 51/70 / 39/72 \\
-30 & 209/243 = 86.01\% & 150/183 = 81.97\% & 38/41 / 61/70 / 51/72 \\
-50 & 225/243 = 92.59\% & 165/183 = 90.16\% & 39/41 / 62/70 / 64/72 \\
-60 & 226/243 = 93.00\% & 166/183 = 90.71\% & 40/41 / 63/70 / 63/72 \\
-70 & 229/243 = 94.24\% & 169/183 = 92.35\% & 40/41 / 65/70 / 64/72 \\
-\best{80（第一阶段最佳）} & \best{232/243 = 95.47\%} & \best{172/183 = 93.99\%} & \best{41/41 / 66/70 / 65/72} \\
-90 & 232/243 = 95.47\% & 172/183 = 93.99\% & 41/41 / 66/70 / 65/72 \\
-100 & 232/243 = 95.47\% & 172/183 = 93.99\% & 41/41 / 66/70 / 65/72 \\
-104（训练末快照，独立复核） & 231/243 = 95.06\% & 171/183 = 93.44\% & 41/41 / 65/70 / 65/72 \\
-\bottomrule
-\end{tabularx}
-\caption{第一阶段 1M 模型从零训练到 104 轮的关键留出评测。}
-\end{table}
+			\begin{table}[htbp]
+				\centering
+				\small
+				\begin{tabularx}{\linewidth}{r>{\centering\arraybackslash}p{3.1cm}>{\centering\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}X}
+					\toprule
+						轮数 & 整体整题正确率 & 多步题正确率 & 3 数 / 4 数 / 5 数 \\
+					\midrule
+						5 & 95/243 = 39.09\% & 50/183 = 27.32\% & 18/41 / 24/70 / 8/72 \\
+						10 & 141/243 = 58.02\% & 93/183 = 50.82\% & 27/41 / 45/70 / 21/72 \\
+						15 & 152/243 = 62.55\% & 100/183 = 54.64\% & 26/41 / 45/70 / 29/72 \\
+						20 & 175/243 = 72.02\% & 120/183 = 65.57\% & 30/41 / 51/70 / 39/72 \\
+						30 & 209/243 = 86.01\% & 150/183 = 81.97\% & 38/41 / 61/70 / 51/72 \\
+						50 & 225/243 = 92.59\% & 165/183 = 90.16\% & 39/41 / 62/70 / 64/72 \\
+						60 & 226/243 = 93.00\% & 166/183 = 90.71\% & 40/41 / 63/70 / 63/72 \\
+						70 & 229/243 = 94.24\% & 169/183 = 92.35\% & 40/41 / 65/70 / 64/72 \\
+						\best{80（第一阶段最佳）} & \best{232/243 = 95.47\%} & \best{172/183 = 93.99\%} & \best{41/41 / 66/70 / 65/72} \\
+						90 & 232/243 = 95.47\% & 172/183 = 93.99\% & 41/41 / 66/70 / 65/72 \\
+						100 & 232/243 = 95.47\% & 172/183 = 93.99\% & 41/41 / 66/70 / 65/72 \\
+						104（训练末快照，独立复核） & 231/243 = 95.06\% & 171/183 = 93.44\% & 41/41 / 65/70 / 65/72 \\
+					\bottomrule
+				\end{tabularx}
+				\caption{第一阶段 1M 模型从零训练到 104 轮的关键留出评测。}
+			\end{table}
 
-第一阶段最佳原始 Transformer 在完整留出集上为：两数加 22/22、减 19/19、乘 19/19，多步 172/183（3 数 41/41、4 数 66/70、5 数 65/72），合计 \best{232/243 = 95.47\%}。启用精确校验后为 243/243；校验层仍只是推理端兜底，不参与训练。剩余错误都在 4/5 数长链（例如 \code{96 + 56 * 51 * 27}、\code{28 * 43 * 67 - 90}），说明容量与长训已把多步泛化从旧 70k 模型的 0/183 提升到绝大多数正确，但尚未达到 100\%。后续低学习率续训把最终结果提高到 \best{234/243 = 96.30\%}，剩余 9 个错误。
+			第一阶段最佳原始 Transformer 在完整留出集上为：两数加 22/22、减 19/19、乘 19/19，多步 172/183（3 数 41/41、4 数 66/70、5 数 65/72），合计 \best{232/243 = 95.47\%}。启用精确校验后为 243/243；校验层仍只是推理端兜底，不参与训练。剩余错误都在 4/5 数长链（例如 \code{96 + 56 * 51 * 27}、\code{28 * 43 * 67 - 90}），说明容量与长训已把多步泛化从旧 70k 模型的 0/183 提升到绝大多数正确，但尚未达到 100\%。后续低学习率续训把最终结果提高到 \best{234/243 = 96.30\%}，剩余 9 个错误。
 
-训练过程的长训曲线由 \file{apps/training/tools/plot_training.py} 从 \code{1m_training_log.csv} 重画为 \file{docs/note/figs/training_curve.png}。\code{--best-model} 选择逻辑已经并入训练器，不再依赖外部脚本；\file{apps/training/tools/monitor_training.py} 的 \code{--wait-new-eval} 可用于在长训期间等下一条评测事件。\code{1m_training_log.csv} 里还记录了每轮的 \code{inactive_percent}：到后期 ReLU 前馈单元中约 95\% 在局部导数为 0，但模型仍能继续学习，进一步说明激活稀疏比例本身不能判断训练是否被“梯度消失”卡死。
+			训练过程的长训曲线由 \file{apps/training/tools/plot_training.py} 从 \code{1m_training_log.csv} 重画为 \file{docs/note/figs/training_curve.png}。\code{--best-model} 选择逻辑已经并入训练器，不再依赖外部脚本；\file{apps/training/tools/monitor_training.py} 的 \code{--wait-new-eval} 可用于在长训期间等下一条评测事件。\code{1m_training_log.csv} 里还记录了每轮的 \code{inactive_percent}：到后期 ReLU 前馈单元中约 95\% 在局部导数为 0，但模型仍能继续学习，进一步说明激活稀疏比例本身不能判断训练是否被“梯度消失”卡死。
 
-\begin{figure}[H]
-\centering
-\includegraphics[width=0.94\linewidth]{figs/training_curve.png}
-\caption{第一阶段长训的损失与留出准确率曲线。}
-\end{figure}
+			\begin{figure}[H]
+				\centering
+				\includegraphics[width=0.94\linewidth]{figs/training_curve.png}
+				\caption{第一阶段长训的损失与留出准确率曲线。}
+			\end{figure}
 
-\subsection{多段续训尝试（12:21--18:50）}
+			\subsection{多段续训尝试（12:21--18:50）}
 
-\begin{itemize}
-\item \textbf{第二阶段（12:21--15:10）}：从第 80 轮最佳权重以 \code{--init-model} 恢复，计划 42 轮、\code{max_lr=0.0005}、其余超参数不变，用 \code{--best-model} 保存阶段最佳。期间共享机器 CPU 仍只有约 6～7 核，每轮约 1000 秒；完成 10 轮后第 5 轮评测 228/243、第 10 轮 226/243，均低于 232/243，因此没有替换权重。日志在 \datafile{1m_training_log.csv}。
-\item \textbf{第三阶段（15:15--15:38）}：从第一阶段第 80 轮最佳权重以更温和的 \code{max_lr=0.00015} 短续训 3 轮、每轮评测（\code{eval-every=1}）。三轮结果依次为 \best{233/243、234/243、234/243}，训练损失 0.002741 $\to$ 0.002179 $\to$ 0.001897；最终采用第 2 轮最佳候选。它把完整留出集成绩从 232/243 提升到 \best{234/243 = 96.30\%}：两数加 22/22、减 19/19、乘 19/19，多步 174/183 = 95.08\%（3 数 41/41、4 数 67/70、5 数 66/72）。启用精确校验仍为 243/243；原始模型剩余 9 个错误都在较长四/五数题。日志在 \datafile{1m_training_log.csv}。
-\item \textbf{第四阶段（15:40--17:53）}：截止时间延长到 18:00 后，从当前 234/243 权重再以 \code{max_lr=0.00012} 续训 24 轮、每 2 轮评测。训练损失从 0.001903 降到 0.000478，但留出整题正确率在 232～234 之间波动：第 4、6 轮为 234/243（与当前正式权重持平），其余为 233/243 或 232/243，没有超过 234。因此不替换正式权重，保留第三阶段第 2 轮候选；本阶段日志在 \datafile{1m_training_log.csv}。
-\item \textbf{第五阶段（18:03--18:50，约 47 分钟）}：从最终 234/243 权重以 \code{max_lr=0.00008}、每轮评测再续训，原计划 8 轮；按“半小时到一小时左右”的要求完成 3 轮后停止。三轮结果为 \best{234/243、233/243、234/243}，训练损失 0.001953 $\to$ 0.001901 $\to$ 0.001744；最佳与正式权重持平，未超过 234，因此不替换。日志在 \datafile{1m_training_log.csv}。1M 模型以来的完整汇总和关键指标可视化见 第~\ref{chap:summary}~章与 图~\ref{fig:dashboard}。
-\end{itemize}
+				\begin{itemize}
+					\item \textbf{第二阶段（12:21--15:10）}：从第 80 轮最佳权重以 \code{--init-model} 恢复，计划 42 轮、\code{max_lr=0.0005}、其余超参数不变，用 \code{--best-model} 保存阶段最佳。期间共享机器 CPU 仍只有约 6～7 核，每轮约 1000 秒；完成 10 轮后第 5 轮评测 228/243、第 10 轮 226/243，均低于 232/243，因此没有替换权重。日志在 \datafile{1m_training_log.csv}。
+					\item \textbf{第三阶段（15:15--15:38）}：从第一阶段第 80 轮最佳权重以更温和的 \code{max_lr=0.00015} 短续训 3 轮、每轮评测（\code{eval-every=1}）。三轮结果依次为 \best{233/243、234/243、234/243}，训练损失 0.002741 $\to$ 0.002179 $\to$ 0.001897；最终采用第 2 轮最佳候选。它把完整留出集成绩从 232/243 提升到 \best{234/243 = 96.30\%}：两数加 22/22、减 19/19、乘 19/19，多步 174/183 = 95.08\%（3 数 41/41、4 数 67/70、5 数 66/72）。启用精确校验仍为 243/243；原始模型剩余 9 个错误都在较长四/五数题。日志在 \datafile{1m_training_log.csv}。
+					\item \textbf{第四阶段（15:40--17:53）}：截止时间延长到 18:00 后，从当前 234/243 权重再以 \code{max_lr=0.00012} 续训 24 轮、每 2 轮评测。训练损失从 0.001903 降到 0.000478，但留出整题正确率在 232～234 之间波动：第 4、6 轮为 234/243（与当前正式权重持平），其余为 233/243 或 232/243，没有超过 234。因此不替换正式权重，保留第三阶段第 2 轮候选；本阶段日志在 \datafile{1m_training_log.csv}。
+					\item \textbf{第五阶段（18:03--18:50，约 47 分钟）}：从最终 234/243 权重以 \code{max_lr=0.00008}、每轮评测再续训，原计划 8 轮；按“半小时到一小时左右”的要求完成 3 轮后停止。三轮结果为 \best{234/243、233/243、234/243}，训练损失 0.001953 $\to$ 0.001901 $\to$ 0.001744；最佳与正式权重持平，未超过 234，因此不替换。日志在 \datafile{1m_training_log.csv}。1M 模型以来的完整汇总和关键指标可视化见 第~\ref{chap:summary}~章与 图~\ref{fig:dashboard}。
+				\end{itemize}
 
-\section{结论摘要}\label{sec:exp-summary}
+		\section{结论摘要}\label{sec:exp-summary}
 
-\begin{itemize}
-	\item ReLU 的高零梯度比例是事实（在 70k 小模型约 77\%～80\%，1M 长训后期约 95\% 的激活局部导数为 0），但在本任务中它\textbf{没有严重制约训练}：同预算下 ReLU 比 $\beta$-退火 Softplus 更快、留出正确率更高，大模型也能在约 95\% 低梯度比例下继续改善。
-	\item $\beta$-退火 Softplus 已在代码中实现，通过 \code{--activation softplus --softplus-beta-start 1 --softplus-beta-end 32} 可复现；它没有被设为默认。
-	\item 扩大模型并长训效果显著：完整扩展留出集原始正确率从旧 70k 模型的 53/243 提升到 1M 模型的 \best{234/243}，多步从 0/183 到 174/183。规模不是唯一因素，数据从课程换成完整多步数据、训练时长、最佳快照选择与低学习率续训同样关键。
-	\item 增加注意力头在固定 \code{d_model} 下不是复制整个注意力块，而是重新划分 Q/K/V 的子空间；权重数量基本不增加，每头宽度变为 $D/H$。
-	\item 检查点文件头已记录激活类型和最终 $\beta$；预测端据权重自动采用同一种激活，不依赖训练命令行。
-\end{itemize}
+			\begin{itemize}
+				\item ReLU 的高零梯度比例是事实（在 70k 小模型约 77\%～80\%，1M 长训后期约 95\% 的激活局部导数为 0），但在本任务中它\textbf{没有严重制约训练}：同预算下 ReLU 比 $\beta$-退火 Softplus 更快、留出正确率更高，大模型也能在约 95\% 低梯度比例下继续改善。
+				\item $\beta$-退火 Softplus 已在代码中实现，通过 \code{--activation softplus --softplus-beta-start 1 --softplus-beta-end 32} 可复现；它没有被设为默认。
+				\item 扩大模型并长训效果显著：完整扩展留出集原始正确率从旧 70k 模型的 53/243 提升到 1M 模型的 \best{234/243}，多步从 0/183 到 174/183。规模不是唯一因素，数据从课程换成完整多步数据、训练时长、最佳快照选择与低学习率续训同样关键。
+				\item 增加注意力头在固定 \code{d_model} 下不是复制整个注意力块，而是重新划分 Q/K/V 的子空间；权重数量基本不增加，每头宽度变为 $D/H$。
+				\item 检查点文件头已记录激活类型和最终 $\beta$；预测端据权重自动采用同一种激活，不依赖训练命令行。
+			\end{itemize}
 
-\chapter{1M 模型训练总结}\label{chap:summary}
+	\chapter{1M 模型训练总结}\label{chap:summary}
 
-本总结汇总模型扩大到约 1M 参数以来的\textbf{全部训练阶段}：从零训练、失败或成功的续训、最终权重选择与独立复核。原始逐轮数据在 \datafile{1m_training_log.csv} 中；可读汇总由 \file{apps/training/tools/visualize_1m_runs.py} 生成。
+		本总结汇总模型扩大到约 1M 参数以来的\textbf{全部训练阶段}：从零训练、失败或成功的续训、最终权重选择与独立复核。原始逐轮数据在 \datafile{1m_training_log.csv} 中；可读汇总由 \file{apps/training/tools/visualize_1m_runs.py} 生成。
 
-\section{一句话结论}
+		\section{一句话结论}
 
-最终采用的模型是 \best{1,010,304 参数}（\code{d_model=128}、5 层、8 头、\code{d_ff=512}、ReLU）的 Transformer。它在完整扩展留出集 243 题上\textbf{不启用任何校验}时原始续写正确 \best{234/243 = 96.30\%}，比之前 70k 小模型的 53/243 提升 \best{181 题}；多步 3～5 数题从 0/183 提升到 \best{174/183 = 95.08\%}。启用精确校验后为 243/243，这是应用层可靠性，不是原始模型准确率。
+			最终采用的模型是 \best{1,010,304 参数}（\code{d_model=128}、5 层、8 头、\code{d_ff=512}、ReLU）的 Transformer。它在完整扩展留出集 243 题上\textbf{不启用任何校验}时原始续写正确 \best{234/243 = 96.30\%}，比之前 70k 小模型的 53/243 提升 \best{181 题}；多步 3～5 数题从 0/183 提升到 \best{174/183 = 95.08\%}。启用精确校验后为 243/243，这是应用层可靠性，不是原始模型准确率。
 
-\section{最终模型的关键数值}
+		\section{最终模型的关键数值}
 
-\begin{table}[H]
-\centering
-\small
-\begin{tabularx}{\linewidth}{Yr}
-\toprule
-指标 & 数值 \\
-\midrule
-可训练参数 & 1,010,304 \\
-权重文件 & 4,041,248 字节（含 32 字节 v2 文件头） \\
-最终权重来源 & 第三阶段第 2 轮最佳候选 \\
-原始整题正确 & \best{234/243 = 96.30\%} \\
-原始多步正确 & \best{174/183 = 95.08\%} \\
-两数加法 / 减法 / 乘法 & 22/22、19/19、19/19（合计 60/60） \\
-3 数 / 4 数 / 5 数多步 & 41/41、67/70、66/72 \\
-原始模型剩余错误 & 9 题：4 数 3 题，5 数 6 题 \\
-精确校验后的计算器 & 243/243 = 100\% \\
-长训后期低梯度前馈单元 & 约 95\% \\
-\bottomrule
-\end{tabularx}
-\caption{最终采用的 1M 模型的关键指标。}
-\end{table}
+			\begin{table}[H]
+				\centering
+				\small
+				\begin{tabularx}{\linewidth}{Yr}
+					\toprule
+						指标 & 数值 \\
+					\midrule
+						可训练参数 & 1,010,304 \\
+						权重文件 & 4,041,248 字节（含 32 字节 v2 文件头） \\
+						最终权重来源 & 第三阶段第 2 轮最佳候选 \\
+						原始整题正确 & \best{234/243 = 96.30\%} \\
+						原始多步正确 & \best{174/183 = 95.08\%} \\
+						两数加法 / 减法 / 乘法 & 22/22、19/19、19/19（合计 60/60） \\
+						3 数 / 4 数 / 5 数多步 & 41/41、67/70、66/72 \\
+						原始模型剩余错误 & 9 题：4 数 3 题，5 数 6 题 \\
+						精确校验后的计算器 & 243/243 = 100\% \\
+						长训后期低梯度前馈单元 & 约 95\% \\
+					\bottomrule
+				\end{tabularx}
+				\caption{最终采用的 1M 模型的关键指标。}
+			\end{table}
 
-原始模型仍有 9 道较长算式答错，例如 \code{96 + 56 * 51 * 27}、\code{28 * 43 * 67 - 90}、\code{98 + 98 * 14 - 85 * 17}。这些题在默认交互模式会明确显示“模型续写与精确算术不一致”，再给出精确修正链和答案；\code{--no-verify} 才只统计原始 Transformer。
+			原始模型仍有 9 道较长算式答错，例如 \code{96 + 56 * 51 * 27}、\code{28 * 43 * 67 - 90}、\code{98 + 98 * 14 - 85 * 17}。这些题在默认交互模式会明确显示“模型续写与精确算术不一致”，再给出精确修正链和答案；\code{--no-verify} 才只统计原始 Transformer。
 
-\section{各阶段总览}
+		\section{各阶段总览}
 
-累计执行 \best{144 轮}（含重跑与续训），日志记录的训练计算时间约 \best{14.48 小时}；这些时间不含训练程序评测、等待和机器被其他任务占用造成的墙钟延迟。
+			累计执行 \best{144 轮}（含重跑与续训），日志记录的训练计算时间约 \best{14.48 小时}；这些时间不含训练程序评测、等待和机器被其他任务占用造成的墙钟延迟。
 
-\begin{table}[H]
-\centering
-\small
-\begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}Xr>{\raggedleft\arraybackslash}p{3.0cm}}
-\toprule
-阶段 & 初始权重 & 学习率设置 & 实际轮数 & 损失（首 $\to$ 末） \\
-\midrule
-1 从零长训 & 随机初始化 & \code{max_lr=0.002}，120 轮计划 & 104 & 1.980929 $\to$ 0.000449 \\
-2 续训尝试 & 阶段 1 第 80 轮 & \code{max_lr=0.0005}，42 轮计划 & 10 & 0.002813 $\to$ 0.002785 \\
-3 温和短续训 & 阶段 1 第 80 轮 & \code{max_lr=0.00015}，3 轮 & 3 & 0.002741 $\to$ 0.001897 \\
-4 低学习率续训 & 阶段 3 第 2 轮 & \code{max_lr=0.00012}，每 2 轮评测 & 24 & 0.001903 $\to$ 0.000478 \\
-5 追加短续训 & 阶段 3 第 2 轮 & \code{max_lr=0.00008}，计划 8 轮 & 3 & 0.001953 $\to$ 0.001744 \\
-\bottomrule
-\end{tabularx}
-\caption{1M 模型以来各阶段的配置、实际轮数和训练损失。}
-\end{table}
+			\begin{table}[H]
+				\centering
+				\small
+				\begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}Xr>{\raggedleft\arraybackslash}p{3.0cm}}
+					\toprule
+						阶段           & 初始权重        & 学习率设置 & 实际轮数 & 损失（首 $\to$ 末） \\
+					\midrule
+						1 从零长训     & 随机初始化      & \code{max_lr=0.002}，120 轮计划 & 104 & 1.980929 $\to$ 0.000449 \\
+						2 续训尝试     & 阶段 1 第 80 轮 & \code{max_lr=0.0005}，42 轮计划 & 10 & 0.002813 $\to$ 0.002785 \\
+						3 温和短续训   & 阶段 1 第 80 轮 & \code{max_lr=0.00015}，3 轮 & 3 & 0.002741 $\to$ 0.001897 \\
+						4 低学习率续训 & 阶段 3 第 2 轮  & \code{max_lr=0.00012}，每 2 轮评测 & 24 & 0.001903 $\to$ 0.000478 \\
+						5 追加短续训   & 阶段 3 第 2 轮  & \code{max_lr=0.00008}，计划 8 轮 & 3 & 0.001953 $\to$ 0.001744 \\
+					\bottomrule
+				\end{tabularx}
+				\caption{1M 模型以来各阶段的配置、实际轮数和训练损失。}
+			\end{table}
 
-\begin{table}[H]
-\centering
-\small
-\begin{tabularx}{\linewidth}{lYr}
-\toprule
-阶段 & 最佳原始正确率 & 最佳轮次 \\
-\midrule
-1 从零长训 & 232/243 = 95.47\% & 80 \\
-2 续训尝试 & 228/243 = 93.83\% & 5 \\
-3 温和短续训 & \best{234/243 = 96.30\%} & \best{2（最终采用）} \\
-4 低学习率续训 & 234/243 = 96.30\% & 4、6 \\
-5 追加短续训 & 234/243 = 96.30\% & 1、3 \\
-\bottomrule
-\end{tabularx}
-\caption{各阶段最佳留出评测；最终采用阶段 3 第 2 轮。}
-\end{table}
+			\begin{table}[H]
+				\centering
+				\small
+				\begin{tabularx}{\linewidth}{lYr}
+					\toprule
+						阶段 & 最佳原始正确率 & 最佳轮次 \\
+					\midrule
+						1 从零长训 & 232/243 = 95.47\% & 80 \\
+						2 续训尝试 & 228/243 = 93.83\% & 5 \\
+						3 温和短续训 & \best{234/243 = 96.30\%} & \best{2（最终采用）} \\
+						4 低学习率续训 & 234/243 = 96.30\% & 4、6 \\
+						5 追加短续训 & 234/243 = 96.30\% & 1、3 \\
+					\bottomrule
+				\end{tabularx}
+				\caption{各阶段最佳留出评测；最终采用阶段 3 第 2 轮。}
+			\end{table}
 
-\subsection{阶段 1：模型容量和长训带来跃升}
+			\subsection{阶段 1：模型容量和长训带来跃升}
 
-模型从随机初始化开始在 109,758 条完整扩展训练数据上训练，留出 243 题：其中两数 60 题、多步 183 题（评测切分参数为 \code{holdout-mod=500}）。典型节点：
+				模型从随机初始化开始在 109,758 条完整扩展训练数据上训练，留出 243 题：其中两数 60 题、多步 183 题（评测切分参数为 \code{holdout-mod=500}）。典型节点：
 
-\begin{table}[H]
-\centering
-\small
-\begin{tabularx}{\linewidth}{r>{\centering\arraybackslash}X>{\centering\arraybackslash}X>{\raggedright\arraybackslash}X}
-\toprule
-轮数 & 整体原始正确率 & 多步题正确率 & 备注 \\
-\midrule
-5 & 95/243 = 39.09\% & 50/183 = 27.32\% & 已开始形成多步模式 \\
-10 & 141/243 = 58.02\% & 93/183 = 50.82\% & 快速增长 \\
-20 & 175/243 = 72.02\% & 120/183 = 65.57\% & 两数题基本掌握 \\
-30 & 209/243 = 86.01\% & 150/183 = 81.97\% & 5 数题 51/72 \\
-50 & 225/243 = 92.59\% & 165/183 = 90.16\% & 两数三类全对 \\
-80 & \best{232/243 = 95.47\%} & \best{172/183 = 93.99\%} & 第一阶段最佳 \\
-104（训练末快照，独立复核） & 231/243 = 95.06\% & 171/183 = 93.44\% & 训练损失已更低但整题正确率未升 \\
-\bottomrule
-\end{tabularx}
-\caption{第一阶段关键评测节点。}
-\end{table}
+				\begin{table}[H]
+					\centering
+					\small
+					\begin{tabularx}{\linewidth}{r>{\centering\arraybackslash}X>{\centering\arraybackslash}X>{\raggedright\arraybackslash}X}
+						\toprule
+							轮数 & 整体原始正确率 & 多步题正确率 & 备注 \\
+						\midrule
+							5 & 95/243 = 39.09\% & 50/183 = 27.32\% & 已开始形成多步模式 \\
+							10 & 141/243 = 58.02\% & 93/183 = 50.82\% & 快速增长 \\
+							20 & 175/243 = 72.02\% & 120/183 = 65.57\% & 两数题基本掌握 \\
+							30 & 209/243 = 86.01\% & 150/183 = 81.97\% & 5 数题 51/72 \\
+							50 & 225/243 = 92.59\% & 165/183 = 90.16\% & 两数三类全对 \\
+							80 & \best{232/243 = 95.47\%} & \best{172/183 = 93.99\%} & 第一阶段最佳 \\
+							104（训练末快照，独立复核） & 231/243 = 95.06\% & 171/183 = 93.44\% & 训练损失已更低但整题正确率未升 \\
+						\bottomrule
+					\end{tabularx}
+					\caption{第一阶段关键评测节点。}
+				\end{table}
 
-训练损失从 1.980929 单调降到约 0.00045，但正确率在高位有波动（第 95 轮曾到 230/243）；所以不能只看损失选权重，训练器因此加入了 \code{--best-model}：每次评测创新高时另存一份最佳权重。
+				训练损失从 1.980929 单调降到约 0.00045，但正确率在高位有波动（第 95 轮曾到 230/243）；所以不能只看损失选权重，训练器因此加入了 \code{--best-model}：每次评测创新高时另存一份最佳权重。
 
-\subsection{阶段 2--5：低学习率续训与最佳快照}
+			\subsection{阶段 2--5：低学习率续训与最佳快照}
 
-\begin{itemize}
-	\item \textbf{阶段 2（10 轮）}：以 \code{max_lr=0.0005} 从阶段 1 第 80 轮权重继续。评测第 5 轮 228/243、第 10 轮 226/243，均未超过 232/243；当时机器 CPU 从约 20 核降到约 6～7 核，每轮从约 290 秒涨到约 1000 秒，计划 42 轮但跑 10 轮后停止，未替换权重。
-	\item \textbf{阶段 3（3 轮）}：把学习率降到 \code{max_lr=0.00015}，从阶段 1 第 80 轮权重短续训。三轮依次为 \best{233/243、234/243、234/243}；第 2 轮成为新的最佳并最终采用，整体从 232/243 提升到 \best{234/243}，多步从 172/183 提升到 \best{174/183}。
-	\item \textbf{阶段 4（24 轮）}：从最终 234/243 权重以 \code{max_lr=0.00012} 继续，每 2 轮评测。最好在第 4、6 轮达到 234/243（与正式权重持平），其余为 233 或 232；训练损失继续降到 0.000478，却没有超过 234/243，因此不替换正式权重。
-\item \textbf{阶段 5（3 轮，约 47 分钟）}：从最终 234/243 权重以 \code{max_lr=0.00008}、每轮评测再续训；原计划 8 轮，按“半小时到一小时左右”的要求，在完成 3 轮后停止。三轮为 \best{234/243、233/243、234/243}，最佳与正式权重持平、没有超过 234/243，因此不替换正式权重。日志在 \datafile{1m_training_log.csv}。
-\end{itemize}
+				\begin{itemize}
+					\item \textbf{阶段 2（10 轮）}：以 \code{max_lr=0.0005} 从阶段 1 第 80 轮权重继续。评测第 5 轮 228/243、第 10 轮 226/243，均未超过 232/243；当时机器 CPU 从约 20 核降到约 6～7 核，每轮从约 290 秒涨到约 1000 秒，计划 42 轮但跑 10 轮后停止，未替换权重。
+					\item \textbf{阶段 3（3 轮）}：把学习率降到 \code{max_lr=0.00015}，从阶段 1 第 80 轮权重短续训。三轮依次为 \best{233/243、234/243、234/243}；第 2 轮成为新的最佳并最终采用，整体从 232/243 提升到 \best{234/243}，多步从 172/183 提升到 \best{174/183}。
+					\item \textbf{阶段 4（24 轮）}：从最终 234/243 权重以 \code{max_lr=0.00012} 继续，每 2 轮评测。最好在第 4、6 轮达到 234/243（与正式权重持平），其余为 233 或 232；训练损失继续降到 0.000478，却没有超过 234/243，因此不替换正式权重。
+					\item \textbf{阶段 5（3 轮，约 47 分钟）}：从最终 234/243 权重以 \code{max_lr=0.00008}、每轮评测再续训；原计划 8 轮，按“半小时到一小时左右”的要求，在完成 3 轮后停止。三轮为 \best{234/243、233/243、234/243}，最佳与正式权重持平、没有超过 234/243，因此不替换正式权重。日志在 \datafile{1m_training_log.csv}。
+				\end{itemize}
 
-这段续训最直接的启示是：\textbf{低学习率短续训可以带来小幅但真实的泛化提升（232→234），但训练更久、损失更低并不保证继续提高准确率。} 保留 \code{--best-model} 与每轮快照，使阶段 3 的提升可以被挑出来，而阶段 4/5 的波动不会覆盖它。
+				这段续训最直接的启示是：\textbf{低学习率短续训可以带来小幅但真实的泛化提升（232→234），但训练更久、损失更低并不保证继续提高准确率。} 保留 \code{--best-model} 与每轮快照，使阶段 3 的提升可以被挑出来，而阶段 4/5 的波动不会覆盖它。
 
-\section{训练诊断：损失、梯度与稀疏度}
+		\section{训练诊断：损失、梯度与稀疏度}
 
-\begin{itemize}
-	\item \textbf{损失与整题正确率不等价}：阶段 4 末损失 0.000478 比阶段 3 第 2 轮的 0.002179 低，但整题正确率是 232/243 对 234/243。模型在拟合训练数据，却不保证留出泛化。
-	\item \textbf{ReLU 低梯度比例很高但训练仍有效}：阶段 1 从第 1 轮约 47.6\% 低梯度逐渐升到末段约 95\%；阶段 3--5 长期维持约 95\%。这里“低梯度”指每个 batch 中激活导数绝对值小于 0.01 的前馈单元比例，不等于整个训练过程中永久死亡的神经元比例。高比例并未让训练停摆，说明残差、注意力和其余活跃单元仍提供了有效梯度。
-	\item \textbf{激活函数对照}：更早的小模型 40 轮对照中，ReLU 留出正确率 335/391 = 85.68\%，$\beta$ 从 1 退火到 32 的 Softplus 为 324/391 = 82.86\%；Softplus 耗时约 4.1 倍（459.3 s 对 110.6 s）。因此最终 1M 模型仍用 ReLU，$\beta$-Softplus 作为可选实现保留。
-	\item \textbf{计算资源影响墙钟，不改变实验结论}：阶段 1 满 20 核约 290 秒/轮；共享机器只剩 6～7 个可用核时约 1000 秒/轮。续训是否停止取决于正确率与时间余量，而不是 CPU 降速本身；所有评测仍使用同一套 243 题留出集与同一贪心解码规则。
-\end{itemize}
+			\begin{itemize}
+				\item \textbf{损失与整题正确率不等价}：阶段 4 末损失 0.000478 比阶段 3 第 2 轮的 0.002179 低，但整题正确率是 232/243 对 234/243。模型在拟合训练数据，却不保证留出泛化。
+				\item \textbf{ReLU 低梯度比例很高但训练仍有效}：阶段 1 从第 1 轮约 47.6\% 低梯度逐渐升到末段约 95\%；阶段 3--5 长期维持约 95\%。这里“低梯度”指每个 batch 中激活导数绝对值小于 0.01 的前馈单元比例，不等于整个训练过程中永久死亡的神经元比例。高比例并未让训练停摆，说明残差、注意力和其余活跃单元仍提供了有效梯度。
+				\item \textbf{激活函数对照}：更早的小模型 40 轮对照中，ReLU 留出正确率 335/391 = 85.68\%，$\beta$ 从 1 退火到 32 的 Softplus 为 324/391 = 82.86\%；Softplus 耗时约 4.1 倍（459.3 s 对 110.6 s）。因此最终 1M 模型仍用 ReLU，$\beta$-Softplus 作为可选实现保留。
+				\item \textbf{计算资源影响墙钟，不改变实验结论}：阶段 1 满 20 核约 290 秒/轮；共享机器只剩 6～7 个可用核时约 1000 秒/轮。续训是否停止取决于正确率与时间余量，而不是 CPU 降速本身；所有评测仍使用同一套 243 题留出集与同一贪心解码规则。
+			\end{itemize}
 
-\section{错误分布}
+		\section{错误分布}
 
-最终原始模型的 243 题错误 9 道，全部是多步题（多步合计 174/183）：
-\begin{itemize}
-	\item 3 数：41/41，100\%
-	\item 4 数：67/70，95.71\%，错误 3 道
-	\item 5 数：66/72，91.67\%，错误 6 道
-\end{itemize}
+			最终原始模型的 243 题错误 9 道，全部是多步题（多步合计 174/183）：
+			\begin{itemize}
+				\item 3 数：41/41，100\%
+				\item 4 数：67/70，95.71\%，错误 3 道
+				\item 5 数：66/72，91.67\%，错误 6 道
+			\end{itemize}
 
-错误示例（期望值 vs 原始模型输出）：
-\begin{itemize}
-	\item \code{96 + 56 * 51 * 27 = 77208} $\to$ \code{78168}
-	\item \code{28 * 43 * 67 - 90 = 80578} $\to$ \code{80798}
-	\item \code{98 + 98 * 14 - 85 * 17 = 25} $\to$ \code{-175}
-\end{itemize}
+			错误示例（期望值 vs 原始模型输出）：
+			\begin{itemize}
+				\item \code{96 + 56 * 51 * 27 = 77208} $\to$ \code{78168}
+				\item \code{28 * 43 * 67 - 90 = 80578} $\to$ \code{80798}
+				\item \code{98 + 98 * 14 - 85 * 17 = 25} $\to$ \code{-175}
+			\end{itemize}
 
-两数加、减、乘全部正确，3 数题也全部正确；剩余问题集中在更长的四/五数链式改写与累计误差。启用精确校验后 243/243 全部正确。
+			两数加、减、乘全部正确，3 数题也全部正确；剩余问题集中在更长的四/五数链式改写与累计误差。启用精确校验后 243/243 全部正确。
 
-\section{重点数值的可视化}\label{sec:dashboard}
+		\section{重点数值的可视化}\label{sec:dashboard}
 
-\begin{figure}[H]
-\centering
-\includegraphics[width=\linewidth]{figs/1m_training_dashboard.png}
-\caption{1M 模型全阶段训练总览：从零学习曲线、全部阶段正确率与历史最佳、训练损失、最终分类正确率。}\label{fig:dashboard}
-\end{figure}
+			\begin{figure}[H]
+				\centering
+				\includegraphics[width=\linewidth]{figs/1m_training_dashboard.png}
+				\caption{1M 模型全阶段训练总览：从零学习曲线、全部阶段正确率与历史最佳、训练损失、最终分类正确率。}\label{fig:dashboard}
+			\end{figure}
 
-四面板图由 \file{apps/training/tools/visualize_1m_runs.py} 从各阶段 CSV 自动生成：
+			四面板图由 \file{apps/training/tools/visualize_1m_runs.py} 从各阶段 CSV 自动生成：
 
-\begin{enumerate}
-	\item \textbf{左上}：阶段 1 从零训练的整体与多步留出正确率，标注 5/20/50/80/100 轮节点。
-	\item \textbf{右上}：所有阶段的原始整题正确率随累计执行轮次的变化，带黑色“历史最佳”阶梯线和 234/243 最高点星标；各阶段是从已保存权重重启的，并非一条连续单调度曲线。
-	\item \textbf{左下}：所有阶段的训练损失（对数纵轴），能同时看到阶段 1 的快速下降和后期续训接近 0.001 以下的细致变化。
-	\item \textbf{右下}：最终采用模型的分类正确率（原始、不含校验），标注 9 个剩余错误的数量分布。
-\end{enumerate}
+			\begin{enumerate}
+				\item \textbf{左上}：阶段 1 从零训练的整体与多步留出正确率，标注 5/20/50/80/100 轮节点。
+				\item \textbf{右上}：所有阶段的原始整题正确率随累计执行轮次的变化，带黑色“历史最佳”阶梯线和 234/243 最高点星标；各阶段是从已保存权重重启的，并非一条连续单调度曲线。
+				\item \textbf{左下}：所有阶段的训练损失（对数纵轴），能同时看到阶段 1 的快速下降和后期续训接近 0.001 以下的细致变化。
+				\item \textbf{右下}：最终采用模型的分类正确率（原始、不含校验），标注 9 个剩余错误的数量分布。
+			\end{enumerate}
 
-配套文件：
-\begin{itemize}
-	\item \pdflink{figs/training_curve.png}{training\_curve.png}：阶段 1 的原始 loss 与 held-out 曲线（含两数各类与多步）。
-	\item \pdflink{../实验数据/1m_evaluation_summary.csv}{1m\_evaluation\_summary.csv}：所有阶段的每个评测点，包含阶段、局部轮次、累计轮次、loss、学习率、低梯度比例、分类正确率。
-	\item \pdflink{../实验数据/1m_run_summary.csv}{1m\_run\_summary.csv}：各阶段的轮数、评测次数、最佳成绩、首末损失与训练耗时。
-	\item 重新生成：项目根目录运行 \code{mingw32-make visualize-1m}。
-\end{itemize}
+			配套文件：
+			\begin{itemize}
+				\item \pdflink{figs/training_curve.png}{training\_curve.png}：阶段 1 的原始 loss 与 held-out 曲线（含两数各类与多步）。
+				\item \pdflink{../实验数据/1m_evaluation_summary.csv}{1m\_evaluation\_summary.csv}：所有阶段的每个评测点，包含阶段、局部轮次、累计轮次、loss、学习率、低梯度比例、分类正确率。
+				\item \pdflink{../实验数据/1m_run_summary.csv}{1m\_run\_summary.csv}：各阶段的轮数、评测次数、最佳成绩、首末损失与训练耗时。
+				\item 重新生成：项目根目录运行 \code{mingw32-make visualize-1m}。
+			\end{itemize}
 
-\section{数据与日志位置}
-\begin{itemize}
-	\item 完整扩展数据：\file{apps/training/resources/expanded_dataset.txt}（110,001 条；训练 109,758、留出 243）
-\item 合并训练日志：\datafile{1m_training_log.csv}（144 行；含 \code{phase}、\code{phase_epoch}、\code{cumulative_epoch}、\code{start_from}、\code{planned_epochs}、\code{phase_max_lr}、\code{phase_elapsed_seconds} 及全部评测列）
-\item 评测点汇总：\datafile{1m_evaluation_summary.csv}
-\item 阶段汇总：\datafile{1m_run_summary.csv}
-	\item 最终权重：唯一保存在 \file{apps/predicting/resources/model.bin}
-	\item 激活与早期规模实验：第~\ref{chap:experiments}~章
-	\item 主说明与复现命令：项目根目录 \file{README.md}
-\end{itemize}
+		\section{数据与日志位置}
+			\begin{itemize}
+				\item 完整扩展数据：\file{apps/training/resources/expanded_dataset.txt}（110,001 条；训练 109,758、留出 243）
+				\item 合并训练日志：\datafile{1m_training_log.csv}（144 行；含 \code{phase}、\code{phase_epoch}、\code{cumulative_epoch}、\code{start_from}、\code{planned_epochs}、\code{phase_max_lr}、\code{phase_elapsed_seconds} 及全部评测列）
+				\item 评测点汇总：\datafile{1m_evaluation_summary.csv}
+				\item 阶段汇总：\datafile{1m_run_summary.csv}
+				\item 最终权重：唯一保存在 \file{apps/predicting/resources/model.bin}
+				\item 激活与早期规模实验：第~\ref{chap:experiments}~章
+				\item 主说明与复现命令：项目根目录 \file{README.md}
+			\end{itemize}
 
 \end{document}

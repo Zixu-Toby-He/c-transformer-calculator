@@ -1,5 +1,6 @@
 # xelatex 编译常见中间文件
 *.aux
+*.toc
 *.log
 *.out
 *.toc

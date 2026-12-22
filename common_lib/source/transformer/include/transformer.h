@@ -18,32 +18,45 @@
  * 训练端和预测端共用此文件，保证两边的结构完全一致。
  */
 
+// 词表的大小（可出现的不同 token 数），直接继承分词器的字符表；当前为 18。
 #define TRANSFORMER_VOCAB_SIZE TOKENIZER_VOCAB_SIZE
 
 // 这些常量可用编译器 -D 选项覆盖，以构建不同规模的对照模型；默认即提交的模型。
+// 最大序列长度（以 token 计），包含 BOS/EOS、提示词和模型续写。
+// 它同时决定位置嵌入表、缓存数组和模型文件头记录的序列上限；当前为 128。
 #ifndef TRANSFORMER_MAX_SEQ_LEN
 #define TRANSFORMER_MAX_SEQ_LEN 128
 #endif
+// 每个 token 的隐藏向量宽度，也是残差路径、注意力和 LayerNorm 的通道数。
+// 当前为 128；必须能被 TRANSFORMER_N_HEADS 整除。
 #ifndef TRANSFORMER_D_MODEL
 #define TRANSFORMER_D_MODEL 128
 #endif
+// 每层多头注意力的头数。每个头在 D_MODEL 宽度内独立计算注意力，
+// 再把各个头拼回原来的宽度；当前为 8。
 #ifndef TRANSFORMER_N_HEADS
 #define TRANSFORMER_N_HEADS 8
 #endif
+// Transformer 解码块的堆叠层数；每层都有独立的可训练参数。当前为 5。
 #ifndef TRANSFORMER_N_LAYERS
 #define TRANSFORMER_N_LAYERS 5
 #endif
+// 前馈网络（FFN）中间层的宽度：D_MODEL → D_FF → D_MODEL。当前为 512。
 #ifndef TRANSFORMER_D_FF
 #define TRANSFORMER_D_FF 512
 #endif
+// 每个注意力头的向量维度，由 D_MODEL 均分给 N_HEADS 得到；当前 128 / 8 = 16。
+// 它也是 Q/K/V 的分块步长，以及注意力打分缩放 sqrt(HEAD_DIM) 中使用的维度。
 #define TRANSFORMER_HEAD_DIM (TRANSFORMER_D_MODEL / TRANSFORMER_N_HEADS)
 
+// LayerNorm 分母中的稳定项：sqrt(方差 + epsilon)，避免方差为 0 时除以零。
+// 当前为 1e-5；它是固定的数值常数，不是学习率或 Dropout 概率。
 #define TRANSFORMER_LN_EPSILON 1.0e-5f
 
 // 前馈网络的激活方式。模型权重文件会记录激活类型与最终 Softplus beta。
 typedef enum
 {
-	TRANSFORMER_ACTIVATION_RELU = 0,
+	TRANSFORMER_ACTIVATION_RELU     = 0,
 	TRANSFORMER_ACTIVATION_SOFTPLUS = 1,
 }
 transformer_activation_t;

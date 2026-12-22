@@ -11,6 +11,7 @@
 | `monitor_training.py` | 读取当前训练日志；`--wait-new-eval` 可作为“出现下一条评测记录”的唤醒器，不修改训练。 | 无，仅标准库 |
 | `merge_training_logs.py` | 可选的日志工具：把分阶段训练的 CSV 日志按 epoch 偏移合并后交给 plot_training.py。 | 无，仅标准库 |
 | `visualize_1m_runs.py` | 从合并日志生成四面板总览图（`docs/note/figs/`）以及评测点、阶段汇总 CSV（`docs/实验数据/`）。 | `matplotlib` |
+| `visualize_token_embeddings.py` | 读取最终权重的词嵌入矩阵，生成数值热图与 PCA 散点图（`docs/note/figs/token_embeddings.png`）。 | `matplotlib`、`numpy` |
 
 从项目根目录优先使用 Makefile 目标：
 
@@ -25,6 +26,7 @@ mingw32-make -C apps/training prototype           # 可选 PyTorch 原型
 mingw32-make monitor                              # 抽查当前训练日志
 mingw32-make wait-eval                            # 等到下一次评测写入 CSV 后返回
 mingw32-make visualize-1m                         # 1M 全阶段总览图 + docs/实验数据/汇总 CSV
+mingw32-make -C apps/training visualize-embeddings  # 由最终权重重画词嵌入热图/PCA 图
 ```
 
 也可以用 `EVAL_MODEL=...` 指定另一份权重，例如比较某个训练快照。脚本也可以从项目根目录直接运行（路径见脚本文件头）；无论直接运行还是经 Makefile，数据、模型、预测程序、日志和图片的默认位置都一致。

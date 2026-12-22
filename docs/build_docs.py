@@ -23,7 +23,7 @@ def compile_document():
 		raise SystemExit("未找到 latexmk；请确认 TeX Live 的 bin 目录在 PATH 中")
 	print(f"[docs] 编译 {DOCUMENT}.tex ...", flush=True)
 	command = [
-		latexmk, "-xelatex", "-interaction=nonstopmode",
+		latexmk, "-g", "-xelatex", "-interaction=nonstopmode",
 		"-halt-on-error", "-file-line-error", f"{DOCUMENT}.tex",
 	]
 	result = subprocess.run(command, cwd=NOTE_DIR)
